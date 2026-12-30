@@ -43,6 +43,8 @@ pub struct RowFrame {
     slots: Vec<PlantingSlot>,
     /// Cumulative arc-length `s` for each ordered slot (`s[0] == 0.0`).
     slot_s: Vec<f64>,
+    /// Compact `f32` copy of `slot_s` for cache-dense Stage 2/3 topology scoring.
+    slot_s_f32: Vec<f32>,
     /// Chord projection `(slot - P_0) · t0` for each ordered slot.
     slot_chord_u: Vec<f64>,
     /// Compact pre-validated caliper (`<= 0.0` if unknown) for cache-dense Stage 1/3 scoring.
@@ -149,6 +151,8 @@ impl RowFrame {
         self.segments.reserve(n - 1);
         self.slot_s.clear();
         self.slot_s.reserve(n);
+        self.slot_s_f32.clear();
+        self.slot_s_f32.reserve(n);
         self.slot_caliper.clear();
         self.slot_caliper.reserve(n);
         self.slot_flags.clear();
@@ -160,6 +164,7 @@ impl RowFrame {
 
         let mut cum_s = 0.0_f64;
         self.slot_s.push(0.0);
+        self.slot_s_f32.push(0.0);
         for slot in &self.slots {
             self.slot_caliper.push(if slot.has_valid_caliper() {
                 slot.prior_caliper_m
@@ -195,6 +200,7 @@ impl RowFrame {
             }
             cum_s += len;
             self.slot_s.push(cum_s);
+            self.slot_s_f32.push(cum_s as f32);
         }
 
         if !cum_s.is_finite() || cum_s <= 1e-9 {
@@ -610,6 +616,11 @@ impl RowFrame {
     #[inline]
     pub fn slot_s(&self) -> &[f64] {
         &self.slot_s
+    }
+
+    #[inline]
+    pub(crate) fn slot_s_f32(&self) -> &[f32] {
+        &self.slot_s_f32
     }
 
     /// Unit tangent X component at each ordered slot.

@@ -101,6 +101,7 @@ pub(crate) fn align_sequence_with_scratch(
 ) -> DtwOutput {
     let slots = frame.slots();
     let slot_s = frame.slot_s();
+    let slot_s_f32 = frame.slot_s_f32();
     let slot_cal = frame.slot_caliper();
     let slot_flags = frame.slot_flags();
     let m = dets.len();
@@ -126,10 +127,10 @@ pub(crate) fn align_sequence_with_scratch(
     } else {
         0.0
     };
-    let inv_spacing = 1.0 / spacing_m.max(1e-6);
-    let g_tol = cfg.graph_edge_tol_m;
-    let g_tol2 = (g_tol * g_tol) as f32;
-    let g_inv_tol = (1.0 / g_tol) as f32;
+    let inv_spacing_f32 = (1.0 / spacing_m.max(1e-6)) as f32;
+    let g_tol_f32 = cfg.graph_edge_tol_m as f32;
+    let g_tol2 = g_tol_f32 * g_tol_f32;
+    let g_inv_tol = 1.0_f32 / g_tol_f32;
 
     // Build sparse gated match edges sorted by (det_idx, slot_idx) using monotonic two-pointer scan.
     sc.edges.clear();
@@ -137,6 +138,9 @@ pub(crate) fn align_sequence_with_scratch(
     sc.det_offsets.reserve(m + 1);
     sc.det_offsets.push(0);
 
+    let mut strictly_1to1 = true;
+    let mut prev_det = u32::MAX;
+    let mut prev_slot = u32::MAX;
     let mut lo = 0usize;
     let mut hi = 0usize;
     for (i, d) in dets.iter().enumerate() {
@@ -160,8 +164,15 @@ pub(crate) fn align_sequence_with_scratch(
 
         for j in lo..hi {
             let ds = d.s_m - slot_s[j];
-            let g_score =
-                graph.topology_score_fast(i, j, slot_s, inv_spacing, g_tol, g_tol2, g_inv_tol);
+            let g_score = graph.topology_score_fast(
+                i,
+                j,
+                slot_s_f32,
+                inv_spacing_f32,
+                g_tol_f32,
+                g_tol2,
+                g_inv_tol,
+            );
             let s_cal = slot_cal[j];
             let cal_pen = if det_cal > 0.0 && s_cal > 0.0 && inv_cal_sigma > 0.0 {
                 let z = abs_f32(det_cal - s_cal) * inv_cal_sigma;
@@ -174,9 +185,16 @@ pub(crate) fn align_sequence_with_scratch(
                 + cfg.weight_graph * (1.0 - g_score)
                 + cfg.weight_caliper * cal_pen;
             let gain = spur + slot_skip_cost_flags(slot_flags[j], cfg) - match_cost;
+            let di = i as u32;
+            let sj = j as u32;
+            if prev_det != u32::MAX && (di <= prev_det || sj <= prev_slot) {
+                strictly_1to1 = false;
+            }
+            prev_det = di;
+            prev_slot = sj;
             sc.edges.push(MatchEdge {
-                det_idx: i as u32,
-                slot_idx: j as u32,
+                det_idx: di,
+                slot_idx: sj,
                 gain,
                 graph_score: g_score as f32,
             });
@@ -193,155 +211,171 @@ pub(crate) fn align_sequence_with_scratch(
         };
     }
 
-    // Forward sparse O(|E| + N) monotonic prefix-max DP:
-    // f_gain[e] = max gain of a strictly increasing chain ending at edge e.
-    if sc.f_gain.len() < num_edges {
-        sc.f_gain.resize(num_edges, 0.0);
-    }
-    if sc.prev_edge.len() < num_edges {
-        sc.prev_edge.resize(num_edges, NONE_EDGE);
-    }
-    if sc.slot_best_v.len() < n {
-        sc.slot_best_v.resize(n, 0.0);
-    }
-    sc.slot_best_v[..n].fill(0.0);
-    if sc.slot_best_e.len() < n {
-        sc.slot_best_e.resize(n, NONE_EDGE);
-    }
-    sc.slot_best_e[..n].fill(NONE_EDGE);
-    if sc.pref_v.len() < n {
-        sc.pref_v.resize(n, 0.0);
-    }
-    sc.pref_v[0] = 0.0;
-    if sc.pref_e.len() < n {
-        sc.pref_e.resize(n, NONE_EDGE);
-    }
-    sc.pref_e[0] = NONE_EDGE;
-
-    let mut opt_gain = 0.0_f64;
-    let mut opt_end = NONE_EDGE;
-    let mut valid_prefix = 0usize;
-
-    for i in 0..m {
-        let start = sc.det_offsets[i] as usize;
-        let end = sc.det_offsets[i + 1] as usize;
-        if start == end {
-            continue;
+    let opt_gain: f64;
+    if strictly_1to1 {
+        // Exact O(|E|) identity: when every edge has strictly increasing (det_idx, slot_idx),
+        // edges never conflict, so optimal chain = {e : gain > 0} and exact dp_delta = edge.gain.
+        sc.chosen_edges.clear();
+        let mut g_sum = 0.0_f64;
+        for (e, edge) in sc.edges.iter().enumerate() {
+            if edge.gain > 0.0 {
+                g_sum += edge.gain;
+                sc.chosen_edges.push(e as u32);
+            }
         }
-        let max_slot = sc.edges[end - 1].slot_idx as usize;
-        if valid_prefix < max_slot {
-            for k in valid_prefix..max_slot {
-                let sv = sc.slot_best_v[k];
-                let pv = sc.pref_v[k];
-                if sv > pv {
-                    sc.pref_v[k + 1] = sv;
-                    sc.pref_e[k + 1] = sc.slot_best_e[k];
-                } else {
-                    sc.pref_v[k + 1] = pv;
-                    sc.pref_e[k + 1] = sc.pref_e[k];
+        opt_gain = g_sum;
+    } else {
+        // Forward sparse O(|E| + N) monotonic prefix-max DP:
+        // f_gain[e] = max gain of a strictly increasing chain ending at edge e.
+        if sc.f_gain.len() < num_edges {
+            sc.f_gain.resize(num_edges, 0.0);
+        }
+        if sc.prev_edge.len() < num_edges {
+            sc.prev_edge.resize(num_edges, NONE_EDGE);
+        }
+        if sc.slot_best_v.len() < n {
+            sc.slot_best_v.resize(n, 0.0);
+        }
+        sc.slot_best_v[..n].fill(0.0);
+        if sc.slot_best_e.len() < n {
+            sc.slot_best_e.resize(n, NONE_EDGE);
+        }
+        sc.slot_best_e[..n].fill(NONE_EDGE);
+        if sc.pref_v.len() < n {
+            sc.pref_v.resize(n, 0.0);
+        }
+        sc.pref_v[0] = 0.0;
+        if sc.pref_e.len() < n {
+            sc.pref_e.resize(n, NONE_EDGE);
+        }
+        sc.pref_e[0] = NONE_EDGE;
+
+        let mut best_g = 0.0_f64;
+        let mut opt_end = NONE_EDGE;
+        let mut valid_prefix = 0usize;
+
+        for i in 0..m {
+            let start = sc.det_offsets[i] as usize;
+            let end = sc.det_offsets[i + 1] as usize;
+            if start == end {
+                continue;
+            }
+            let max_slot = sc.edges[end - 1].slot_idx as usize;
+            if valid_prefix < max_slot {
+                for k in valid_prefix..max_slot {
+                    let sv = sc.slot_best_v[k];
+                    let pv = sc.pref_v[k];
+                    if sv > pv {
+                        sc.pref_v[k + 1] = sv;
+                        sc.pref_e[k + 1] = sc.slot_best_e[k];
+                    } else {
+                        sc.pref_v[k + 1] = pv;
+                        sc.pref_e[k + 1] = sc.pref_e[k];
+                    }
+                }
+                valid_prefix = max_slot;
+            }
+            for e in start..end {
+                let edge = sc.edges[e];
+                let sj = edge.slot_idx as usize;
+                let fg = sc.pref_v[sj] + edge.gain;
+                sc.f_gain[e] = fg;
+                sc.prev_edge[e] = sc.pref_e[sj];
+                if fg > best_g {
+                    best_g = fg;
+                    opt_end = e as u32;
                 }
             }
-            valid_prefix = max_slot;
+            let mut min_dirty = usize::MAX;
+            for e in start..end {
+                let fg = sc.f_gain[e];
+                let sj = sc.edges[e].slot_idx as usize;
+                if fg > sc.slot_best_v[sj] {
+                    sc.slot_best_v[sj] = fg;
+                    sc.slot_best_e[sj] = e as u32;
+                    if sj < min_dirty {
+                        min_dirty = sj;
+                    }
+                }
+            }
+            if min_dirty < valid_prefix {
+                valid_prefix = min_dirty;
+            }
         }
-        for e in start..end {
+        opt_gain = best_g;
+
+        // Backward sparse O(|E| + N) monotonic suffix-max DP (reuses `slot_best_v` and `pref_v`).
+        if sc.b_gain.len() < num_edges {
+            sc.b_gain.resize(num_edges, 0.0);
+        }
+        sc.slot_best_v[..n].fill(0.0);
+        sc.pref_v[n - 1] = 0.0;
+        let mut valid_suffix = n - 1;
+
+        for i in (0..m).rev() {
+            let start = sc.det_offsets[i] as usize;
+            let end = sc.det_offsets[i + 1] as usize;
+            if start == end {
+                continue;
+            }
+            let min_slot = sc.edges[start].slot_idx as usize;
+            while valid_suffix > min_slot {
+                let k = valid_suffix - 1;
+                let sv = sc.slot_best_v[k + 1];
+                let nv = sc.pref_v[k + 1];
+                sc.pref_v[k] = if sv > nv { sv } else { nv };
+                valid_suffix = k;
+            }
+            for e in start..end {
+                let edge = sc.edges[e];
+                sc.b_gain[e] = edge.gain + sc.pref_v[edge.slot_idx as usize];
+            }
+            let mut max_dirty = 0usize;
+            let mut any_dirty = false;
+            for e in start..end {
+                let bg = sc.b_gain[e];
+                let sj = sc.edges[e].slot_idx as usize;
+                if bg > sc.slot_best_v[sj] {
+                    sc.slot_best_v[sj] = bg;
+                    if !any_dirty || sj > max_dirty {
+                        max_dirty = sj;
+                        any_dirty = true;
+                    }
+                }
+            }
+            if any_dirty && max_dirty > valid_suffix {
+                valid_suffix = max_dirty;
+            }
+        }
+
+        // Record top-2 full-chain gains per slot for O(1) competing-detection margin lookup.
+        if sc.slot_top2.len() < n {
+            sc.slot_top2
+                .resize(n, (f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
+        }
+        sc.slot_top2[..n].fill((f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
+        for e in 0..num_edges {
             let edge = sc.edges[e];
-            let sj = edge.slot_idx as usize;
-            let fg = sc.pref_v[sj] + edge.gain;
-            sc.f_gain[e] = fg;
-            sc.prev_edge[e] = sc.pref_e[sj];
-            if fg > opt_gain {
-                opt_gain = fg;
-                opt_end = e as u32;
+            let cg = sc.f_gain[e] + sc.b_gain[e] - edge.gain;
+            let entry = &mut sc.slot_top2[edge.slot_idx as usize];
+            if cg > entry.0 {
+                entry.2 = entry.0;
+                entry.0 = cg;
+                entry.1 = e as u32;
+            } else if cg > entry.2 {
+                entry.2 = cg;
             }
         }
-        let mut min_dirty = usize::MAX;
-        for e in start..end {
-            let fg = sc.f_gain[e];
-            let sj = sc.edges[e].slot_idx as usize;
-            if fg > sc.slot_best_v[sj] {
-                sc.slot_best_v[sj] = fg;
-                sc.slot_best_e[sj] = e as u32;
-                if sj < min_dirty {
-                    min_dirty = sj;
-                }
-            }
-        }
-        if min_dirty < valid_prefix {
-            valid_prefix = min_dirty;
-        }
-    }
 
-    // Backward sparse O(|E| + N) monotonic suffix-max DP (reuses `slot_best_v` and `pref_v`).
-    if sc.b_gain.len() < num_edges {
-        sc.b_gain.resize(num_edges, 0.0);
+        // Backtrack optimal chain of edges (strictly increasing in both det_idx and slot_idx).
+        sc.chosen_edges.clear();
+        let mut cur = opt_end;
+        while cur != NONE_EDGE {
+            sc.chosen_edges.push(cur);
+            cur = sc.prev_edge[cur as usize];
+        }
+        sc.chosen_edges.reverse();
     }
-    sc.slot_best_v[..n].fill(0.0);
-    sc.pref_v[n - 1] = 0.0;
-    let mut valid_suffix = n - 1;
-
-    for i in (0..m).rev() {
-        let start = sc.det_offsets[i] as usize;
-        let end = sc.det_offsets[i + 1] as usize;
-        if start == end {
-            continue;
-        }
-        let min_slot = sc.edges[start].slot_idx as usize;
-        while valid_suffix > min_slot {
-            let k = valid_suffix - 1;
-            let sv = sc.slot_best_v[k + 1];
-            let nv = sc.pref_v[k + 1];
-            sc.pref_v[k] = if sv > nv { sv } else { nv };
-            valid_suffix = k;
-        }
-        for e in start..end {
-            let edge = sc.edges[e];
-            sc.b_gain[e] = edge.gain + sc.pref_v[edge.slot_idx as usize];
-        }
-        let mut max_dirty = 0usize;
-        let mut any_dirty = false;
-        for e in start..end {
-            let bg = sc.b_gain[e];
-            let sj = sc.edges[e].slot_idx as usize;
-            if bg > sc.slot_best_v[sj] {
-                sc.slot_best_v[sj] = bg;
-                if !any_dirty || sj > max_dirty {
-                    max_dirty = sj;
-                    any_dirty = true;
-                }
-            }
-        }
-        if any_dirty && max_dirty > valid_suffix {
-            valid_suffix = max_dirty;
-        }
-    }
-
-    // Record top-2 full-chain gains per slot for O(1) competing-detection margin lookup.
-    if sc.slot_top2.len() < n {
-        sc.slot_top2
-            .resize(n, (f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
-    }
-    sc.slot_top2[..n].fill((f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
-    for e in 0..num_edges {
-        let edge = sc.edges[e];
-        let cg = sc.f_gain[e] + sc.b_gain[e] - edge.gain;
-        let entry = &mut sc.slot_top2[edge.slot_idx as usize];
-        if cg > entry.0 {
-            entry.2 = entry.0;
-            entry.0 = cg;
-            entry.1 = e as u32;
-        } else if cg > entry.2 {
-            entry.2 = cg;
-        }
-    }
-
-    // Backtrack optimal chain of edges (strictly increasing in both det_idx and slot_idx).
-    sc.chosen_edges.clear();
-    let mut cur = opt_end;
-    while cur != NONE_EDGE {
-        sc.chosen_edges.push(cur);
-        cur = sc.prev_edge[cur as usize];
-    }
-    sc.chosen_edges.reverse();
 
     let chosen_len = sc.chosen_edges.len();
     let mut assignments = Vec::with_capacity(chosen_len);
@@ -420,26 +454,30 @@ pub(crate) fn align_sequence_with_scratch(
         };
 
         // 2. Exact second-best DP delta excluding edge e_idx = (di, sj).
-        let mut best_alt_gain = opt_gain - edge.gain;
+        let dp_delta = if strictly_1to1 {
+            edge.gain.max(0.0)
+        } else {
+            let mut best_alt_gain = opt_gain - edge.gain;
 
-        let alt_start = sc.det_offsets[di] as usize;
-        let alt_end = sc.det_offsets[di + 1] as usize;
-        for alt_e in alt_start..alt_end {
-            if alt_e != e_idx {
-                let alt_cg = sc.f_gain[alt_e] + sc.b_gain[alt_e] - sc.edges[alt_e].gain;
-                if alt_cg > best_alt_gain {
-                    best_alt_gain = alt_cg;
+            let alt_start = sc.det_offsets[di] as usize;
+            let alt_end = sc.det_offsets[di + 1] as usize;
+            for alt_e in alt_start..alt_end {
+                if alt_e != e_idx {
+                    let alt_cg = sc.f_gain[alt_e] + sc.b_gain[alt_e] - sc.edges[alt_e].gain;
+                    if alt_cg > best_alt_gain {
+                        best_alt_gain = alt_cg;
+                    }
                 }
             }
-        }
 
-        let (top_g, top_e, sec_g) = sc.slot_top2[sj];
-        let alt_slot_g = if top_e != e_u32 { top_g } else { sec_g };
-        if alt_slot_g > best_alt_gain {
-            best_alt_gain = alt_slot_g;
-        }
+            let (top_g, top_e, sec_g) = sc.slot_top2[sj];
+            let alt_slot_g = if top_e != e_u32 { top_g } else { sec_g };
+            if alt_slot_g > best_alt_gain {
+                best_alt_gain = alt_slot_g;
+            }
 
-        let dp_delta = (opt_gain - best_alt_gain).max(0.0);
+            (opt_gain - best_alt_gain).max(0.0)
+        };
         let dp_margin_m = if inv_weight_along > 0.0 {
             fast_sqrt_f32((dp_delta * inv_weight_along) as f32)
         } else {
