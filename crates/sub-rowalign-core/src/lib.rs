@@ -2,8 +2,8 @@
 //! planting-row slot alignment and trunk-width-augmented particle-filter localization.
 //!
 //! Pipeline stages:
-//! 1. **Stage 1 (`ransac`):** 1D along-track RANSAC + 2D SE(2) Kabsch closed-form RANSAC with
-//!    trimmed least-squares refinement.
+//! 1. **Stage 1 (`ransac`):** 1D Hough shift voting + 2D SE(2) line-slope / Kabsch closed-form
+//!    RANSAC with trimmed least-squares refinement.
 //! 2. **Stage 2 (`graph`):** Tree-SLAM cascade-graph k-NN neighborhood association
 //!    (`arxiv:2507.12093`).
 //! 3. **Stage 3 (`dtw`):** Gap-penalized monotonic 1-to-1 DP alignment with forward-backward
@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod dtw;
 pub mod frame;
 pub mod graph;
+pub(crate) mod math;
 pub mod ransac;
 pub mod seetree;
 pub mod types;
@@ -31,6 +32,44 @@ pub use crate::types::{
     PlantingSlot, Pose2D, PoseEstimate, PoseStd, RowAlignResult, SeeTreeConfig, TrunkDetection,
     FLAG_EXPECTED_EMPTY, FLAG_KNOWN_REPLANT,
 };
+
+/// Reusable scratch workspace for zero-allocation-churn batch row registration via
+/// [`align_row_with_scratch`].
+#[derive(Clone, Debug, Default)]
+pub struct RowAlignWorkspace {
+    frame: RowFrame,
+    seg_lens: Vec<f64>,
+    id_scratch: Vec<u64>,
+    raw_coords: Vec<RowCoord>,
+    aligned_dets: Vec<graph::AlignedDetection>,
+    out_of_corridor_ids: Vec<u64>,
+    ransac_scratch: ransac::RansacScratch,
+    graph: graph::NeighborhoodGraph,
+    dtw_scratch: dtw::DtwScratch,
+}
+
+impl RowAlignWorkspace {
+    /// Creates an empty reusable workspace that grows lazily on first use.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a reusable workspace pre-sized for rows of up to `slots_cap` slots and
+    /// `detections_cap` detections.
+    pub fn with_capacity(slots_cap: usize, detections_cap: usize) -> Self {
+        Self {
+            frame: RowFrame::default(),
+            seg_lens: Vec::with_capacity(slots_cap),
+            id_scratch: Vec::new(),
+            raw_coords: Vec::with_capacity(detections_cap),
+            aligned_dets: Vec::with_capacity(detections_cap),
+            out_of_corridor_ids: Vec::new(),
+            ransac_scratch: ransac::RansacScratch::with_capacity(detections_cap),
+            graph: graph::NeighborhoodGraph::default(),
+            dtw_scratch: dtw::DtwScratch::with_capacity(slots_cap, detections_cap),
+        }
+    }
+}
 
 /// Validates `AlignConfig` parameters and rejects non-finite or out-of-range values.
 fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
@@ -87,7 +126,7 @@ fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
 
 /// Aligns detected trunk landmarks against a surveyed planting row.
 ///
-/// Runs Stage 1 (1D/2D SE(2) RANSAC), Stage 2 (cascade-graph k-NN neighborhood scoring), and
+/// Runs Stage 1 (1D/2D SE(2) Hough/RANSAC), Stage 2 (cascade-graph k-NN neighborhood scoring), and
 /// Stage 3 (gap-penalized monotonic 1-to-1 DP alignment) in a deterministic local metric ENU
 /// row frame.
 pub fn align_row(
@@ -95,17 +134,34 @@ pub fn align_row(
     detections: &[TrunkDetection],
     cfg: &AlignConfig,
 ) -> Result<RowAlignResult, AlignError> {
+    let mut ws = RowAlignWorkspace::with_capacity(slots.len(), detections.len());
+    align_row_with_scratch(slots, detections, cfg, &mut ws)
+}
+
+/// Aligns detected trunk landmarks against a surveyed planting row, reusing all intermediate
+/// scratch buffers inside `ws` to eliminate per-row heap churn across multi-row batches.
+///
+/// Produces bit-identical output to [`align_row`].
+pub fn align_row_with_scratch(
+    slots: &[PlantingSlot],
+    detections: &[TrunkDetection],
+    cfg: &AlignConfig,
+    ws: &mut RowAlignWorkspace,
+) -> Result<RowAlignResult, AlignError> {
     validate_config(cfg)?;
-    let frame = RowFrame::from_slots(slots)?;
+    ws.frame
+        .rebuild_from_slots(slots, &mut ws.seg_lens, &mut ws.id_scratch)?;
 
     let spacing_m = if cfg.nominal_spacing_m > 0.0 {
         cfg.nominal_spacing_m
     } else {
-        frame.median_spacing_m()
+        ws.frame.median_spacing_m()
     };
 
-    // Validate detections and project onto raw row frame.
-    let mut raw_coords = Vec::with_capacity(detections.len());
+    // Validate detections and project onto raw row frame using O(1) hinted projection.
+    ws.raw_coords.clear();
+    ws.raw_coords.reserve(detections.len());
+    let mut hint = 0usize;
     for det in detections {
         if !det.x_m.is_finite()
             || !det.y_m.is_finite()
@@ -114,49 +170,78 @@ pub fn align_row(
         {
             return Err(AlignError::NonFiniteInput);
         }
-        raw_coords.push(frame.project_unchecked(det.x_m, det.y_m));
+        ws.raw_coords
+            .push(ws.frame.project_unchecked_hinted(det.x_m, det.y_m, &mut hint));
     }
 
-    // Stage 1: Global 1D / 2D SE(2) RANSAC registration.
-    let stage1 = ransac::estimate_row_transform(&frame, detections, &raw_coords, cfg, spacing_m);
+    // Stage 1: Global 1D / 2D SE(2) Hough/RANSAC registration.
+    let stage1 = ransac::estimate_row_transform_with_scratch(
+        &ws.frame,
+        detections,
+        &ws.raw_coords,
+        cfg,
+        spacing_m,
+        &mut ws.ransac_scratch,
+    );
 
     // Apply Stage 1 transform and partition detections into in-corridor vs out-of-corridor.
-    let mut aligned_dets: Vec<graph::AlignedDetection> = Vec::with_capacity(detections.len());
-    let mut out_of_corridor_ids: Vec<u64> = Vec::new();
+    ws.aligned_dets.clear();
+    ws.aligned_dets.reserve(detections.len());
+    ws.out_of_corridor_ids.clear();
 
-    for (det, rc) in detections.iter().zip(raw_coords.iter()) {
-        let (s_m, n_m) = if stage1.use_se2 {
+    if stage1.use_se2 {
+        let mut proj_hint = 0usize;
+        for det in detections {
             let (ax, ay) = stage1.se2.apply(det.x_m, det.y_m);
-            let proj = frame.project_unchecked(ax, ay);
-            (proj.along_track_m, proj.cross_track_m)
-        } else {
-            (rc.along_track_m + stage1.row_shift_m, rc.cross_track_m)
-        };
-
-        if frame::abs_f64(n_m) <= cfg.max_cross_track_m {
-            aligned_dets.push(graph::AlignedDetection {
-                det: *det,
-                s_m,
-                n_m,
-            });
-        } else {
-            out_of_corridor_ids.push(det.detection_id);
+            let proj = ws.frame.project_unchecked_hinted(ax, ay, &mut proj_hint);
+            if frame::abs_f64(proj.cross_track_m) <= cfg.max_cross_track_m {
+                ws.aligned_dets.push(graph::AlignedDetection {
+                    det: *det,
+                    s_m: proj.along_track_m,
+                    n_m: proj.cross_track_m,
+                });
+            } else {
+                ws.out_of_corridor_ids.push(det.detection_id);
+            }
+        }
+    } else {
+        for (det, rc) in detections.iter().zip(ws.raw_coords.iter()) {
+            let s_m = rc.along_track_m + stage1.row_shift_m;
+            let n_m = rc.cross_track_m;
+            if frame::abs_f64(n_m) <= cfg.max_cross_track_m {
+                ws.aligned_dets.push(graph::AlignedDetection {
+                    det: *det,
+                    s_m,
+                    n_m,
+                });
+            } else {
+                ws.out_of_corridor_ids.push(det.detection_id);
+            }
         }
     }
 
     // Sort in-corridor detections monotonically by aligned along-track coordinate.
-    aligned_dets.sort_by(|a, b| {
+    ws.aligned_dets.sort_by(|a, b| {
         a.s_m
             .total_cmp(&b.s_m)
             .then_with(|| a.det.detection_id.cmp(&b.det.detection_id))
     });
 
     // Stage 2: Build k-NN spatial neighborhood graph.
-    let nb_graph = graph::NeighborhoodGraph::build(&aligned_dets, cfg);
+    ws.graph.rebuild(&ws.aligned_dets, cfg);
 
     // Stage 3: Gap-penalized monotonic 1-to-1 DP alignment.
-    let mut dtw_out = dtw::align_sequence(&frame, &aligned_dets, &nb_graph, cfg, spacing_m);
-    dtw_out.unmatched_detection_ids.extend(out_of_corridor_ids);
+    let mut dtw_out = dtw::align_sequence_with_scratch(
+        &ws.frame,
+        &ws.aligned_dets,
+        &ws.graph,
+        cfg,
+        spacing_m,
+        &mut ws.dtw_scratch,
+    );
+    dtw_out
+        .unmatched_detection_ids
+        .extend_from_slice(&ws.out_of_corridor_ids);
 
     Ok(RowAlignResult {
         assignments: dtw_out.assignments,

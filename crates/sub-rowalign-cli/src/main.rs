@@ -12,8 +12,8 @@ use std::process;
 
 use serde::{Deserialize, Serialize};
 use sub_rowalign_core::{
-    align_row, AlignConfig, Assignment, PlantingSlot, Pose2D, PoseEstimate, PoseStd,
-    SeeTreeConfig, SeeTreeFilter, TrunkDetection,
+    align_row_with_scratch, AlignConfig, Assignment, PlantingSlot, Pose2D, PoseEstimate, PoseStd,
+    RowAlignWorkspace, SeeTreeConfig, SeeTreeFilter, TrunkDetection,
 };
 
 use crate::sim::{generate_dataset, LocalizeSequence, LocalizeStep, SimParams};
@@ -273,9 +273,10 @@ fn cmd_align(args: &[String]) -> Result<(), String> {
     let mut all_unmatched = Vec::new();
     let mut row_summaries = Vec::with_capacity(row_list.len());
 
+    let mut ws = RowAlignWorkspace::new();
     for ((row_id, mut r_slots), r_dets) in row_list.into_iter().zip(dets_per_row) {
         r_slots.sort_by_key(|s| s.slot_index);
-        let res = align_row(&r_slots, &r_dets, &cfg)
+        let res = align_row_with_scratch(&r_slots, &r_dets, &cfg, &mut ws)
             .map_err(|e| format!("align_row failed for row {row_id}: {e}"))?;
         row_summaries.push(PerRowAlignSummary {
             row_id,
@@ -519,7 +520,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
-    let mut rounds = 5usize;
+    let mut rounds = 9usize;
     let mut check_gates = false;
     let mut as_json = false;
 
@@ -539,19 +540,38 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         write_json(None, &report)?;
     } else {
         println!(
-            "batch_registration: slots={} rows={} median={:.2} ms (gate < {:.1} ms) [{}]",
+            "batch_registration: slots={} rows={} p50={:.2} ms p95={:.2} ms min={:.2} ms max={:.2} ms ({:.0} slots/s, gate < {:.1} ms) [{}]",
             report.batch_total_slots,
             report.batch_rows,
-            report.batch_median_ms,
+            report.batch_stats.p50_ms,
+            report.batch_stats.p95_ms,
+            report.batch_stats.min_ms,
+            report.batch_stats.max_ms,
+            report.batch_slots_per_sec,
             report.batch_gate_ms,
             if report.batch_passed { "PASS" } else { "FAIL" }
         );
         println!(
-            "seetree_filter: particles={} trunks={} steps={} mean={:.4} ms/step (gate < {:.1} ms/step) [{}]",
+            "batch_registration_workspace: slots={} rows={} p50={:.2} ms p95={:.2} ms min={:.2} ms max={:.2} ms ({:.0} slots/s)",
+            report.batch_total_slots,
+            report.batch_rows,
+            report.batch_workspace_stats.p50_ms,
+            report.batch_workspace_stats.p95_ms,
+            report.batch_workspace_stats.min_ms,
+            report.batch_workspace_stats.max_ms,
+            report.batch_workspace_slots_per_sec,
+        );
+        println!(
+            "seetree_filter: particles={} trunks={} steps={} mean={:.4} ms/step p50={:.4} ms p95={:.4} ms min={:.4} ms max={:.4} ms ({:.0} steps/s, gate < {:.2} ms/step) [{}]",
             report.seetree_particles,
             report.seetree_visible_trunks,
             report.seetree_steps,
             report.seetree_mean_step_ms,
+            report.seetree_step_stats.p50_ms,
+            report.seetree_step_stats.p95_ms,
+            report.seetree_step_stats.min_ms,
+            report.seetree_step_stats.max_ms,
+            report.seetree_steps_per_sec,
             report.seetree_gate_ms,
             if report.seetree_passed { "PASS" } else { "FAIL" }
         );

@@ -9,11 +9,12 @@
 
 use alloc::vec::Vec;
 
+use crate::math::{abs_f64 as math_abs_f64, fast_sqrt_f64};
 use crate::types::{AlignError, PlantingSlot};
 
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
-    f64::from_bits(x.to_bits() & 0x7FFF_FFFF_FFFF_FFFF)
+    math_abs_f64(x)
 }
 
 /// Projected row-frame coordinates in metres.
@@ -36,12 +37,14 @@ struct RowSegment {
 }
 
 /// Precomputed planting-row polyline frame in local metric ENU coordinates.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RowFrame {
     /// Ordered slots sorted ascending by `slot_index`.
     slots: Vec<PlantingSlot>,
     /// Cumulative arc-length `s` for each ordered slot (`s[0] == 0.0`).
     slot_s: Vec<f64>,
+    /// Chord projection `(slot - P_0) · t0` for each ordered slot.
+    slot_chord_u: Vec<f64>,
     /// Unit forward tangent `(tx, ty)` at each ordered slot.
     slot_tx: Vec<f64>,
     slot_ty: Vec<f64>,
@@ -49,7 +52,12 @@ pub struct RowFrame {
     segments: Vec<RowSegment>,
     /// True if all slots are collinear along `(ax0, ay0) + s * (tx0, ty0)` within 1e-6 m.
     is_straight: bool,
-    /// First slot coordinates and unit chord tangent for O(1) straight-row projection.
+    /// True if every segment advances strictly forward along the chord `(tx0, ty0)`,
+    /// enabling exact O(1) hinted / O(log N) chord-bounded projection.
+    is_chord_monotonic: bool,
+    /// Maximum perpendicular deviation of any slot from the chord `P_0 -> P_{N-1}`.
+    max_chord_dev_m: f64,
+    /// First slot coordinates and unit chord tangent.
     ax0: f64,
     ay0: f64,
     tx0: f64,
@@ -66,11 +74,26 @@ impl RowFrame {
     /// Rejects fewer than 2 slots, non-finite coordinates, duplicate `slot_index` or `slot_id`,
     /// or degenerate (zero-length) segments.
     pub fn from_slots(input_slots: &[PlantingSlot]) -> Result<Self, AlignError> {
+        let mut frame = Self::default();
+        let mut seg_lens = Vec::with_capacity(input_slots.len().saturating_sub(1));
+        let mut id_scratch = Vec::new();
+        frame.rebuild_from_slots(input_slots, &mut seg_lens, &mut id_scratch)?;
+        Ok(frame)
+    }
+
+    /// Rebuilds this `RowFrame` in place reusing internal buffers (zero heap churn in batch mode).
+    pub(crate) fn rebuild_from_slots(
+        &mut self,
+        input_slots: &[PlantingSlot],
+        seg_lens: &mut Vec<f64>,
+        id_scratch: &mut Vec<u64>,
+    ) -> Result<(), AlignError> {
         if input_slots.len() < 2 {
             return Err(AlignError::InsufficientSlots);
         }
 
-        let mut slots = Vec::with_capacity(input_slots.len());
+        self.slots.clear();
+        self.slots.reserve(input_slots.len());
         let mut already_sorted = true;
         let mut prev_idx = 0u32;
         for (i, &slot) in input_slots.iter().enumerate() {
@@ -82,12 +105,12 @@ impl RowFrame {
                 already_sorted = false;
             }
             prev_idx = slot.slot_index;
-            slots.push(slot);
+            self.slots.push(slot);
         }
 
         if !already_sorted {
-            slots.sort_by_key(|s| s.slot_index);
-            for pair in slots.windows(2) {
+            self.slots.sort_by_key(|s| s.slot_index);
+            for pair in self.slots.windows(2) {
                 if pair[0].slot_index == pair[1].slot_index {
                     return Err(AlignError::InvalidSlotOrder);
                 }
@@ -96,43 +119,50 @@ impl RowFrame {
 
         // Fast-path check for strictly increasing slot_id (common case), fallback to sort check.
         let mut ids_strictly_inc = true;
-        for pair in slots.windows(2) {
+        for pair in self.slots.windows(2) {
             if pair[1].slot_id <= pair[0].slot_id {
                 ids_strictly_inc = false;
                 break;
             }
         }
         if !ids_strictly_inc {
-            let mut ids: Vec<u64> = slots.iter().map(|s| s.slot_id).collect();
-            ids.sort_unstable();
-            for pair in ids.windows(2) {
+            id_scratch.clear();
+            id_scratch.reserve(self.slots.len());
+            for s in &self.slots {
+                id_scratch.push(s.slot_id);
+            }
+            id_scratch.sort_unstable();
+            for pair in id_scratch.windows(2) {
                 if pair[0] == pair[1] {
                     return Err(AlignError::InvalidSlotOrder);
                 }
             }
         }
 
-        let n = slots.len();
-        let mut segments = Vec::with_capacity(n - 1);
-        let mut slot_s = Vec::with_capacity(n);
-        let mut seg_lens = Vec::with_capacity(n - 1);
+        let n = self.slots.len();
+        self.segments.clear();
+        self.segments.reserve(n - 1);
+        self.slot_s.clear();
+        self.slot_s.reserve(n);
+        seg_lens.clear();
+        seg_lens.reserve(n - 1);
 
         let mut cum_s = 0.0_f64;
-        slot_s.push(0.0);
+        self.slot_s.push(0.0);
 
         for k in 0..(n - 1) {
-            let a = slots[k];
-            let b = slots[k + 1];
+            let a = self.slots[k];
+            let b = self.slots[k + 1];
             let dx = b.x_m - a.x_m;
             let dy = b.y_m - a.y_m;
-            let len = libm::sqrt(dx * dx + dy * dy);
+            let len = fast_sqrt_f64(dx * dx + dy * dy);
             if !len.is_finite() || len <= 1e-9 {
                 return Err(AlignError::DegenerateRowGeometry);
             }
             let inv_len = 1.0 / len;
             let tx = dx * inv_len;
             let ty = dy * inv_len;
-            segments.push(RowSegment {
+            self.segments.push(RowSegment {
                 ax: a.x_m,
                 ay: a.y_m,
                 tx,
@@ -142,97 +172,217 @@ impl RowFrame {
             });
             seg_lens.push(len);
             cum_s += len;
-            slot_s.push(cum_s);
+            self.slot_s.push(cum_s);
         }
 
         if !cum_s.is_finite() || cum_s <= 1e-9 {
             return Err(AlignError::DegenerateRowGeometry);
         }
 
-        // Check whether all vertices are collinear along the chord P_0 -> P_{N-1}.
-        let ax0 = slots[0].x_m;
-        let ay0 = slots[0].y_m;
-        let chord_dx = slots[n - 1].x_m - ax0;
-        let chord_dy = slots[n - 1].y_m - ay0;
-        let chord_len = libm::sqrt(chord_dx * chord_dx + chord_dy * chord_dy);
-        let (is_straight, tx0, ty0) = if chord_len > 1e-9
-            && abs_f64(cum_s - chord_len) <= 1e-6 * cum_s.max(1.0)
-        {
-            let ctx = chord_dx / chord_len;
-            let cty = chord_dy / chord_len;
-            let mut straight = true;
-            for seg in &segments {
-                if seg.tx * ctx + seg.ty * cty < 1.0 - 1e-10 {
-                    straight = false;
-                    break;
-                }
-            }
-            if straight {
-                for slot in &slots {
-                    let n_off = -cty * (slot.x_m - ax0) + ctx * (slot.y_m - ay0);
-                    if abs_f64(n_off) > 1e-6 {
-                        straight = false;
-                        break;
-                    }
-                }
-            }
-            (straight, ctx, cty)
+        // Compute chord basis P_0 -> P_{N-1}, chord monotonicity, and collinearity.
+        let ax0 = self.slots[0].x_m;
+        let ay0 = self.slots[0].y_m;
+        let chord_dx = self.slots[n - 1].x_m - ax0;
+        let chord_dy = self.slots[n - 1].y_m - ay0;
+        let chord_len = fast_sqrt_f64(chord_dx * chord_dx + chord_dy * chord_dy);
+        let (tx0, ty0, has_chord) = if chord_len > 1e-9 {
+            let inv_cl = 1.0 / chord_len;
+            (chord_dx * inv_cl, chord_dy * inv_cl, true)
         } else {
-            (false, segments[0].tx, segments[0].ty)
+            (self.segments[0].tx, self.segments[0].ty, false)
         };
 
+        self.slot_chord_u.clear();
+        self.slot_chord_u.reserve(n);
+        let mut max_dev = 0.0_f64;
+        let mut chord_monotonic = has_chord;
+        let mut prev_u = -1.0_f64;
+
+        for (k, slot) in self.slots.iter().enumerate() {
+            let rx = slot.x_m - ax0;
+            let ry = slot.y_m - ay0;
+            let u = rx * tx0 + ry * ty0;
+            let dev = abs_f64(-ty0 * rx + tx0 * ry);
+            if dev > max_dev {
+                max_dev = dev;
+            }
+            if k > 0 && u <= prev_u + 1e-9 {
+                chord_monotonic = false;
+            }
+            prev_u = u;
+            self.slot_chord_u.push(u);
+        }
+
+        let mut is_straight = has_chord
+            && max_dev <= 1e-6
+            && abs_f64(cum_s - chord_len) <= 1e-6 * cum_s.max(1.0);
+
+        if chord_monotonic || is_straight {
+            for seg in &self.segments {
+                let dot = seg.tx * tx0 + seg.ty * ty0;
+                if dot <= 1e-6 {
+                    chord_monotonic = false;
+                }
+                if dot < 1.0 - 1e-10 {
+                    is_straight = false;
+                }
+            }
+        }
+
         // Compute per-slot smoothed forward unit tangents.
-        let mut slot_tx = Vec::with_capacity(n);
-        let mut slot_ty = Vec::with_capacity(n);
+        self.slot_tx.clear();
+        self.slot_ty.clear();
         if is_straight {
-            slot_tx.resize(n, tx0);
-            slot_ty.resize(n, ty0);
+            self.slot_tx.resize(n, tx0);
+            self.slot_ty.resize(n, ty0);
         } else {
+            self.slot_tx.reserve(n);
+            self.slot_ty.reserve(n);
             for k in 0..n {
                 let (tx, ty) = if k == 0 {
-                    (segments[0].tx, segments[0].ty)
+                    (self.segments[0].tx, self.segments[0].ty)
                 } else if k == n - 1 {
-                    let last = segments[n - 2];
+                    let last = self.segments[n - 2];
                     (last.tx, last.ty)
                 } else {
-                    let a = segments[k - 1];
-                    let b = segments[k];
+                    let a = self.segments[k - 1];
+                    let b = self.segments[k];
                     let sx = a.tx + b.tx;
                     let sy = a.ty + b.ty;
-                    let norm = libm::sqrt(sx * sx + sy * sy);
+                    let norm = fast_sqrt_f64(sx * sx + sy * sy);
                     if norm > 1e-9 {
-                        (sx / norm, sy / norm)
+                        let inv_n = 1.0 / norm;
+                        (sx * inv_n, sy * inv_n)
                     } else {
                         (b.tx, b.ty)
                     }
                 };
-                slot_tx.push(tx);
-                slot_ty.push(ty);
+                self.slot_tx.push(tx);
+                self.slot_ty.push(ty);
             }
         }
 
-        seg_lens.sort_by(|a, b| a.total_cmp(b));
-        let mid = seg_lens.len() / 2;
-        let median_spacing_m = if seg_lens.len() % 2 == 1 {
-            seg_lens[mid]
+        // O(N) median consecutive slot spacing via selection.
+        let m_len = seg_lens.len();
+        let mid = m_len / 2;
+        let median_spacing_m = if m_len % 2 == 1 {
+            *seg_lens
+                .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+                .1
         } else {
-            0.5 * (seg_lens[mid - 1] + seg_lens[mid])
+            let (left, hi_val, _) = seg_lens.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            let hi = *hi_val;
+            let lo = left
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, |acc, v| if v > acc { v } else { acc });
+            0.5 * (lo + hi)
         };
 
-        Ok(Self {
-            slots,
-            slot_s,
-            slot_tx,
-            slot_ty,
-            segments,
-            is_straight,
-            ax0,
-            ay0,
-            tx0,
-            ty0,
-            total_length_m: cum_s,
-            median_spacing_m,
-        })
+        self.is_straight = is_straight;
+        self.is_chord_monotonic = chord_monotonic;
+        self.max_chord_dev_m = max_dev;
+        self.ax0 = ax0;
+        self.ay0 = ay0;
+        self.tx0 = tx0;
+        self.ty0 = ty0;
+        self.total_length_m = cum_s;
+        self.median_spacing_m = median_spacing_m;
+
+        Ok(())
+    }
+
+    /// Evaluates squared distance and `(along_track_m, cross_track_m)` on segment `k`.
+    #[inline(always)]
+    fn eval_segment(&self, k: usize, x_m: f64, y_m: f64) -> (f64, f64, f64) {
+        let num_segs = self.segments.len();
+        let seg = self.segments[k];
+        let rx = x_m - seg.ax;
+        let ry = y_m - seg.ay;
+        let u_raw = rx * seg.tx + ry * seg.ty;
+        let u = if num_segs == 1 {
+            u_raw
+        } else if k == 0 {
+            if u_raw < seg.len {
+                u_raw
+            } else {
+                seg.len
+            }
+        } else if k == num_segs - 1 {
+            if u_raw > 0.0 {
+                u_raw
+            } else {
+                0.0
+            }
+        } else if u_raw < 0.0 {
+            0.0
+        } else if u_raw > seg.len {
+            seg.len
+        } else {
+            u_raw
+        };
+
+        let dx = rx - u * seg.tx;
+        let dy = ry - u * seg.ty;
+        let d2 = dx * dx + dy * dy;
+        let n_val = -seg.ty * rx + seg.tx * ry;
+        (d2, seg.s0 + u, n_val)
+    }
+
+    /// Exact outward chord-bounded segment search starting from initial segment `k0`.
+    ///
+    /// Because `(tx0, ty0)` is a unit vector and `slot_chord_u` is strictly increasing,
+    /// any point on segment `k` lies within `[slot_chord_u[k], slot_chord_u[k+1]]` along the
+    /// chord (with segment 0 bounded above by `slot_chord_u[1]` and the last segment bounded
+    /// below by `slot_chord_u[num_segs - 1]`). Expansion terminates as soon as the chord
+    /// distance alone exceeds `best_d2`, yielding bit-identical exactness in O(1) amortized steps.
+    #[inline]
+    fn project_chord_monotonic_from(&self, x_m: f64, y_m: f64, u_q: f64, k0: usize) -> (RowCoord, usize) {
+        let num_segs = self.segments.len();
+        let (mut best_d2, mut best_s, mut best_n) = self.eval_segment(k0, x_m, y_m);
+        let mut best_k = k0;
+
+        // Expand right (k > k0): tie-breaker prefers smaller k, so strict `<` is exact.
+        let mut k = k0 + 1;
+        while k < num_segs {
+            let du = self.slot_chord_u[k] - u_q;
+            if du > 0.0 && du * du >= best_d2 {
+                break;
+            }
+            let (d2, s, n_val) = self.eval_segment(k, x_m, y_m);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_s = s;
+                best_n = n_val;
+                best_k = k;
+            }
+            k += 1;
+        }
+
+        // Expand left (k < k0): tie-breaker prefers smaller k, so `<=` on exact tie is exact.
+        let mut kl = k0;
+        while kl > 0 {
+            kl -= 1;
+            let du = u_q - self.slot_chord_u[kl + 1];
+            if du > 0.0 && du * du >= best_d2 {
+                break;
+            }
+            let (d2, s, n_val) = self.eval_segment(kl, x_m, y_m);
+            if d2 < best_d2 || (d2 == best_d2 && kl < best_k) {
+                best_d2 = d2;
+                best_s = s;
+                best_n = n_val;
+                best_k = kl;
+            }
+        }
+
+        (
+            RowCoord {
+                along_track_m: best_s,
+                cross_track_m: best_n,
+            },
+            best_k,
+        )
     }
 
     /// Projects a world ENU point `(x_m, y_m)` onto the row polyline.
@@ -258,52 +408,88 @@ impl RowFrame {
             };
         }
 
-        let num_segs = self.segments.len();
+        if self.is_chord_monotonic {
+            let u_q = (x_m - self.ax0) * self.tx0 + (y_m - self.ay0) * self.ty0;
+            let num_segs = self.segments.len();
+            let k0 = self
+                .slot_chord_u
+                .partition_point(|&u| u <= u_q)
+                .saturating_sub(1)
+                .min(num_segs - 1);
+            return self.project_chord_monotonic_from(x_m, y_m, u_q, k0).0;
+        }
+
+        self.project_full_scan(x_m, y_m)
+    }
+
+    /// Fast hinted projection for already-validated finite ENU coordinates along ordered
+    /// or nearly-ordered detection streams. Updates `hint` to the winning segment index.
+    #[inline]
+    pub fn project_unchecked_hinted(&self, x_m: f64, y_m: f64, hint: &mut usize) -> RowCoord {
+        if self.is_straight {
+            let rx = x_m - self.ax0;
+            let ry = y_m - self.ay0;
+            return RowCoord {
+                along_track_m: rx * self.tx0 + ry * self.ty0,
+                cross_track_m: -self.ty0 * rx + self.tx0 * ry,
+            };
+        }
+
+        if self.is_chord_monotonic {
+            let u_q = (x_m - self.ax0) * self.tx0 + (y_m - self.ay0) * self.ty0;
+            let num_segs = self.segments.len();
+            let mut k0 = (*hint).min(num_segs - 1);
+
+            // Walk locally up to 8 steps from `hint`; fall back to binary search on large jumps.
+            let mut steps = 0u8;
+            if u_q >= self.slot_chord_u[k0 + 1] {
+                while k0 + 1 < num_segs && u_q >= self.slot_chord_u[k0 + 1] {
+                    k0 += 1;
+                    steps += 1;
+                    if steps >= 8 {
+                        k0 = self
+                            .slot_chord_u
+                            .partition_point(|&u| u <= u_q)
+                            .saturating_sub(1)
+                            .min(num_segs - 1);
+                        break;
+                    }
+                }
+            } else if u_q < self.slot_chord_u[k0] {
+                while k0 > 0 && u_q < self.slot_chord_u[k0] {
+                    k0 -= 1;
+                    steps += 1;
+                    if steps >= 8 {
+                        k0 = self
+                            .slot_chord_u
+                            .partition_point(|&u| u <= u_q)
+                            .saturating_sub(1)
+                            .min(num_segs - 1);
+                        break;
+                    }
+                }
+            }
+
+            let (coord, best_k) = self.project_chord_monotonic_from(x_m, y_m, u_q, k0);
+            *hint = best_k;
+            return coord;
+        }
+
+        self.project_full_scan(x_m, y_m)
+    }
+
+    fn project_full_scan(&self, x_m: f64, y_m: f64) -> RowCoord {
         let mut best_d2 = f64::INFINITY;
         let mut best_s = 0.0_f64;
         let mut best_n = 0.0_f64;
-
-        for (k, seg) in self.segments.iter().enumerate() {
-            let rx = x_m - seg.ax;
-            let ry = y_m - seg.ay;
-            let u_raw = rx * seg.tx + ry * seg.ty;
-            let u = if num_segs == 1 {
-                u_raw
-            } else if k == 0 {
-                if u_raw < seg.len {
-                    u_raw
-                } else {
-                    seg.len
-                }
-            } else if k == num_segs - 1 {
-                if u_raw > 0.0 {
-                    u_raw
-                } else {
-                    0.0
-                }
-            } else if u_raw < 0.0 {
-                0.0
-            } else if u_raw > seg.len {
-                seg.len
-            } else {
-                u_raw
-            };
-
-            let px = seg.ax + u * seg.tx;
-            let py = seg.ay + u * seg.ty;
-            let dx = x_m - px;
-            let dy = y_m - py;
-            let d2 = dx * dx + dy * dy;
-
+        for k in 0..self.segments.len() {
+            let (d2, s, n_val) = self.eval_segment(k, x_m, y_m);
             if d2 < best_d2 {
                 best_d2 = d2;
-                best_s = seg.s0 + u;
-                // Left-of-forward signed perpendicular distance:
-                // n = -t_y * (x - p_x) + t_x * (y - p_y).
-                best_n = -seg.ty * rx + seg.tx * ry;
+                best_s = s;
+                best_n = n_val;
             }
         }
-
         RowCoord {
             along_track_m: best_s,
             cross_track_m: best_n,
@@ -373,5 +559,30 @@ impl RowFrame {
     #[inline]
     pub fn median_spacing_m(&self) -> f64 {
         self.median_spacing_m
+    }
+
+    #[inline]
+    pub(crate) fn is_straight(&self) -> bool {
+        self.is_straight
+    }
+
+    #[inline]
+    pub(crate) fn is_chord_monotonic(&self) -> bool {
+        self.is_chord_monotonic
+    }
+
+    #[inline]
+    pub(crate) fn max_chord_dev_m(&self) -> f64 {
+        self.max_chord_dev_m
+    }
+
+    #[inline]
+    pub(crate) fn slot_chord_u(&self) -> &[f64] {
+        &self.slot_chord_u
+    }
+
+    #[inline]
+    pub(crate) fn chord_basis(&self) -> (f64, f64, f64, f64) {
+        (self.ax0, self.ay0, self.tx0, self.ty0)
     }
 }

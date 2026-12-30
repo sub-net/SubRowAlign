@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use sub_rowalign_core::{
-    align_row, AlignConfig, AlignError, MatchStatus, PlantingSlot, RowFrame, TrunkDetection,
-    FLAG_EXPECTED_EMPTY,
+    align_row, align_row_with_scratch, AlignConfig, AlignError, MatchStatus, PlantingSlot,
+    RowAlignWorkspace, RowFrame, TrunkDetection, FLAG_EXPECTED_EMPTY,
 };
 
 struct TestRng(u64);
@@ -628,4 +628,201 @@ fn batch_performance_sanity() {
         elapsed
     );
     let _ = elapsed;
+}
+
+#[test]
+fn torture_curved_row_5gap_18pct_spurious_2_8m_drift_3deg_skew() {
+    // Torture scenarios: curved polyline rows (radius 180 m, 200 trees at 0.9 m spacing),
+    // 20% missing trees including explicit 5-tree consecutive gaps, 18% spurious trellis posts,
+    // +/-2.8 m along-track GNSS drift, +/-0.14 m per-trunk jitter, and +/-3.0 deg heading skew.
+    // Also verifies `align_row_with_scratch` is bit-identical to `align_row` across rows.
+    let scenarios: [(u64, f64, f64, f64); 4] = [
+        (9101, 2.8, 3.0_f64.to_radians(), 180.0),
+        (9202, -2.8, -3.0_f64.to_radians(), 180.0),
+        (9303, 2.6, -2.8_f64.to_radians(), 140.0),
+        (9404, -2.5, 2.9_f64.to_radians(), 220.0),
+    ];
+
+    let mut ws = RowAlignWorkspace::with_capacity(200, 240);
+    let mut total_tp = 0usize;
+    let mut total_fp = 0usize;
+    let mut total_true = 0usize;
+
+    for (seed, gnss_bias_s, skew_rad, radius) in scenarios {
+        let mut rng = TestRng::new(seed);
+        let n_slots = 200usize;
+        let spacing = 0.9_f64;
+
+        let mut slots = Vec::with_capacity(n_slots);
+        for k in 0..n_slots {
+            let ang = (k as f64) * spacing / radius;
+            let lat_jit = 0.02 * rng.next_signed();
+            let nx = -ang.sin();
+            let ny = ang.cos();
+            slots.push(PlantingSlot {
+                slot_id: 50_000 + (k as u64) + 1,
+                row_id: 5,
+                slot_index: k as u32,
+                x_m: radius * ang.sin() + lat_jit * nx,
+                y_m: radius * (1.0 - ang.cos()) + lat_jit * ny,
+                prior_caliper_m: 0.055 + 0.085 * (rng.next_f64() as f32),
+                flags: 0,
+            });
+        }
+
+        // Explicit 5-tree consecutive gaps at 45..=49 and 125..=129.
+        let explicit_gaps: HashSet<usize> = [45, 46, 47, 48, 49, 125, 126, 127, 128, 129]
+            .into_iter()
+            .collect();
+        let mut missing_idx = explicit_gaps.clone();
+        while missing_idx.len() < 40 {
+            let idx = (rng.next_u64() as usize) % n_slots;
+            if matches!(idx, 0 | 1 | 44 | 50 | 51 | 124 | 130 | 131 | 198 | 199) {
+                continue;
+            }
+            missing_idx.insert(idx);
+        }
+
+        let mid = &slots[n_slots / 2];
+        let mid_ang = ((n_slots / 2) as f64) * spacing / radius;
+        let mid_tx = mid_ang.cos();
+        let mid_ty = mid_ang.sin();
+        let cos_s = skew_rad.cos();
+        let sin_s = skew_rad.sin();
+
+        let apply_distortion = |x: f64, y: f64| -> (f64, f64) {
+            let dx = x - mid.x_m;
+            let dy = y - mid.y_m;
+            let rx = mid.x_m + cos_s * dx - sin_s * dy;
+            let ry = mid.y_m + sin_s * dx + cos_s * dy;
+            (rx + gnss_bias_s * mid_tx, ry + gnss_bias_s * mid_ty)
+        };
+
+        let mut dets = Vec::new();
+        let mut truth: HashMap<u64, u64> = HashMap::new();
+        let mut next_det_id = 1u64;
+
+        for (idx, slot) in slots.iter().enumerate() {
+            if missing_idx.contains(&idx) {
+                continue;
+            }
+            let ang = (idx as f64) * spacing / radius;
+            let tx = ang.cos();
+            let ty = ang.sin();
+            let nx = -ty;
+            let ny = tx;
+            let js = 0.14 * rng.next_signed();
+            let jn = 0.14 * rng.next_signed();
+            let (x_obs, y_obs) = apply_distortion(
+                slot.x_m + js * tx + jn * nx,
+                slot.y_m + js * ty + jn * ny,
+            );
+            let det_id = next_det_id;
+            next_det_id += 1;
+            dets.push(TrunkDetection {
+                detection_id: det_id,
+                x_m: x_obs,
+                y_m: y_obs,
+                caliper_m: (slot.prior_caliper_m + 0.008 * (rng.next_signed() as f32)).max(0.02),
+                confidence: 0.90,
+            });
+            truth.insert(det_id, slot.slot_id);
+        }
+
+        // Add ~18% spurious trellis posts (36 posts off-grid along curve).
+        let n_spurious = 36usize;
+        for p in 0..n_spurious {
+            let base_idx = ((p * 5 + 4) % (n_slots - 2)) as f64;
+            let s_pos = (base_idx + 0.45 + 0.05 * rng.next_signed()) * spacing;
+            let ang = s_pos / radius;
+            let nx = -ang.sin();
+            let ny = ang.cos();
+            let n_pos = if p % 2 == 0 {
+                0.32 * if p % 4 == 0 { 1.0 } else { -1.0 }
+            } else {
+                0.16 * rng.next_signed()
+            };
+            let (x_obs, y_obs) = apply_distortion(
+                radius * ang.sin() + n_pos * nx,
+                radius * (1.0 - ang.cos()) + n_pos * ny,
+            );
+            let det_id = next_det_id;
+            next_det_id += 1;
+            dets.push(TrunkDetection {
+                detection_id: det_id,
+                x_m: x_obs,
+                y_m: y_obs,
+                caliper_m: 0.055,
+                confidence: 0.78,
+            });
+        }
+
+        let cfg = AlignConfig::default();
+        let res_ws = align_row_with_scratch(&slots, &dets, &cfg, &mut ws)
+            .expect("torture workspace alignment succeeds");
+        let res_direct = align_row(&slots, &dets, &cfg).expect("torture direct alignment succeeds");
+        assert_eq!(
+            res_ws, res_direct,
+            "seed {seed}: align_row_with_scratch must be bit-identical to align_row"
+        );
+
+        let mut tp = 0usize;
+        let mut fp = 0usize;
+        let mut assigned_by_slot: HashMap<u64, u64> = HashMap::new();
+        for a in &res_ws.assignments {
+            assigned_by_slot.insert(a.slot_id, a.detection_id);
+            match truth.get(&a.detection_id) {
+                Some(&expected) if expected == a.slot_id => tp += 1,
+                _ => fp += 1,
+            }
+        }
+
+        let precision = tp as f64 / (tp + fp) as f64;
+        let recall = tp as f64 / truth.len() as f64;
+        assert!(
+            precision >= 0.99,
+            "seed {seed}: torture precision {:.4} < 0.99 (tp={tp}, fp={fp}, shift={:.3}, heading_deg={:.3}, inlier_ratio={:.3}, first={:?})",
+            precision,
+            res_ws.row_shift_m,
+            (res_ws.row_heading_residual_rad as f64).to_degrees(),
+            res_ws.inlier_ratio,
+            res_ws.assignments.iter().take(3).map(|a| (a.detection_id, a.slot_id, truth.get(&a.detection_id))).collect::<Vec<_>>()
+        );
+        assert!(
+            recall >= 0.99,
+            "seed {seed}: torture recall {:.4} < 0.99 (tp={tp}, truth={})",
+            recall,
+            truth.len()
+        );
+
+        // Zero cascade shifts after every 5-tree consecutive gap.
+        for after_gap_idx in [50usize, 51, 130, 131] {
+            let slot_id = slots[after_gap_idx].slot_id;
+            let assigned_det = assigned_by_slot
+                .get(&slot_id)
+                .copied()
+                .unwrap_or_else(|| panic!("seed {seed}: slot {after_gap_idx} after 5-tree gap missed"));
+            assert_eq!(
+                truth.get(&assigned_det).copied(),
+                Some(slot_id),
+                "seed {seed}: cascade shift at slot {after_gap_idx} after 5-tree gap"
+            );
+        }
+
+        for &gap_idx in &explicit_gaps {
+            assert!(
+                res_ws.missing_slot_ids.contains(&slots[gap_idx].slot_id),
+                "seed {seed}: 5-gap slot {gap_idx} not in missing_slot_ids"
+            );
+        }
+
+        total_tp += tp;
+        total_fp += fp;
+        total_true += truth.len();
+    }
+
+    let agg_prec = total_tp as f64 / (total_tp + total_fp) as f64;
+    let agg_rec = total_tp as f64 / total_true as f64;
+    assert!(agg_prec >= 0.99, "torture agg precision {agg_prec:.4} < 0.99");
+    assert!(agg_rec >= 0.99, "torture agg recall {agg_rec:.4} < 0.99");
 }

@@ -2,12 +2,12 @@
 //! solved in exact sparse `O(|E| log N)` via Fenwick trees (Binary Indexed Trees),
 //! with forward-backward exact second-best DP deltas, missing-slot detection, and replant flagging.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::frame::RowFrame;
 use crate::graph::{caliper_penalty, AlignedDetection, NeighborhoodGraph};
-use crate::types::{AlignConfig, Assignment, MatchStatus};
+use crate::math::fast_sqrt_f64;
+use crate::types::{AlignConfig, Assignment, MatchStatus, PlantingSlot};
 
 /// Output of Stage 3 sequence alignment.
 #[derive(Clone, Debug)]
@@ -20,55 +20,104 @@ pub struct DtwOutput {
 /// Precomputed gated match candidate edge `(det_idx, slot_idx)` with positive/signed net gain.
 #[derive(Clone, Copy, Debug)]
 struct MatchEdge {
-    det_idx: usize,
-    slot_idx: usize,
-    /// Net cost savings `spurious_det_cost + slot_skip_cost[slot_idx] - match_cost`.
+    det_idx: u32,
+    slot_idx: u32,
+    /// Net cost savings `spurious_det_cost + slot_skip_cost(slot) - match_cost`.
     gain: f64,
     graph_score: f32,
 }
 
-const NONE_EDGE: usize = usize::MAX;
+const NONE_EDGE: u32 = u32::MAX;
 
-/// Prefix-maximum Fenwick tree storing `(max_gain, argmax_edge_idx)` over 1-indexed positions.
-struct MaxFenwick {
-    vals: Vec<f64>,
-    idxs: Vec<usize>,
+/// Reusable scratch buffers for zero-allocation-churn Stage 3 sparse Fenwick DP.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DtwScratch {
+    edges: Vec<MatchEdge>,
+    det_offsets: Vec<u32>,
+    f_gain: Vec<f64>,
+    prev_edge: Vec<u32>,
+    b_gain: Vec<f64>,
+    bit_vals: Vec<f64>,
+    bit_idxs: Vec<u32>,
+    slot_top2: Vec<(f64, u32, f64)>,
+    chosen_edges: Vec<u32>,
 }
 
-impl MaxFenwick {
-    fn new(size: usize) -> Self {
+impl DtwScratch {
+    pub(crate) fn with_capacity(slots_cap: usize, dets_cap: usize) -> Self {
+        let edge_cap = dets_cap.saturating_mul(2);
         Self {
-            vals: vec![0.0_f64; size + 1],
-            idxs: vec![NONE_EDGE; size + 1],
+            edges: Vec::with_capacity(edge_cap),
+            det_offsets: Vec::with_capacity(dets_cap + 1),
+            f_gain: Vec::with_capacity(edge_cap),
+            prev_edge: Vec::with_capacity(edge_cap),
+            b_gain: Vec::with_capacity(edge_cap),
+            bit_vals: Vec::with_capacity(slots_cap + 1),
+            bit_idxs: Vec::with_capacity(slots_cap + 1),
+            slot_top2: Vec::with_capacity(slots_cap),
+            chosen_edges: Vec::with_capacity(dets_cap.min(slots_cap)),
         }
     }
+}
 
-    #[inline]
-    fn update(&mut self, mut pos: usize, val: f64, edge_idx: usize) {
-        let len = self.vals.len();
-        while pos < len {
-            if val > self.vals[pos] {
-                self.vals[pos] = val;
-                self.idxs[pos] = edge_idx;
-            }
-            pos += pos & pos.wrapping_neg();
-        }
+#[inline(always)]
+fn slot_skip_cost(slot: &PlantingSlot, cfg: &AlignConfig) -> f64 {
+    if slot.is_expected_empty() || slot.is_known_replant() {
+        cfg.expected_empty_gap_cost
+    } else {
+        cfg.gap_slot_cost
     }
+}
 
-    #[inline]
-    fn query(&self, mut pos: usize) -> (f64, usize) {
-        let mut best_v = 0.0_f64;
-        let mut best_i = NONE_EDGE;
-        while pos > 0 {
-            let v = self.vals[pos];
-            if v > best_v {
-                best_v = v;
-                best_i = self.idxs[pos];
-            }
-            pos &= pos - 1;
+#[inline(always)]
+fn fenwick_update_with_idx(vals: &mut [f64], idxs: &mut [u32], mut pos: usize, val: f64, edge_idx: u32) {
+    let len = vals.len();
+    while pos < len {
+        if val > vals[pos] {
+            vals[pos] = val;
+            idxs[pos] = edge_idx;
         }
-        (best_v, best_i)
+        pos += pos & pos.wrapping_neg();
     }
+}
+
+#[inline(always)]
+fn fenwick_query_with_idx(vals: &[f64], idxs: &[u32], mut pos: usize) -> (f64, u32) {
+    let mut best_v = 0.0_f64;
+    let mut best_i = NONE_EDGE;
+    while pos > 0 {
+        let v = vals[pos];
+        if v > best_v {
+            best_v = v;
+            best_i = idxs[pos];
+        }
+        pos &= pos - 1;
+    }
+    (best_v, best_i)
+}
+
+#[inline(always)]
+fn fenwick_update_val(vals: &mut [f64], mut pos: usize, val: f64) {
+    let len = vals.len();
+    while pos < len {
+        if val > vals[pos] {
+            vals[pos] = val;
+        }
+        pos += pos & pos.wrapping_neg();
+    }
+}
+
+#[inline(always)]
+fn fenwick_query_val(vals: &[f64], mut pos: usize) -> f64 {
+    let mut best_v = 0.0_f64;
+    while pos > 0 {
+        let v = vals[pos];
+        if v > best_v {
+            best_v = v;
+        }
+        pos &= pos - 1;
+    }
+    best_v
 }
 
 /// Runs Stage 3 monotonic 1-to-1 DP alignment over in-corridor detections and ordered slots.
@@ -82,6 +131,18 @@ pub fn align_sequence(
     graph: &NeighborhoodGraph,
     cfg: &AlignConfig,
     spacing_m: f64,
+) -> DtwOutput {
+    let mut scratch = DtwScratch::with_capacity(frame.slots().len(), dets.len());
+    align_sequence_with_scratch(frame, dets, graph, cfg, spacing_m, &mut scratch)
+}
+
+pub(crate) fn align_sequence_with_scratch(
+    frame: &RowFrame,
+    dets: &[AlignedDetection],
+    graph: &NeighborhoodGraph,
+    cfg: &AlignConfig,
+    spacing_m: f64,
+    sc: &mut DtwScratch,
 ) -> DtwOutput {
     let slots = frame.slots();
     let slot_s = frame.slot_s();
@@ -103,25 +164,27 @@ pub fn align_sequence(
     };
 
     let spur = cfg.spurious_det_cost;
-    let slot_skip_costs: Vec<f64> = slots
-        .iter()
-        .map(|s| {
-            if s.is_expected_empty() || s.is_known_replant() {
-                cfg.expected_empty_gap_cost
-            } else {
-                cfg.gap_slot_cost
-            }
-        })
-        .collect();
 
-    // Build sparse gated match edges sorted by (det_idx, slot_idx).
-    let mut edges: Vec<MatchEdge> = Vec::with_capacity(m * 2);
-    let mut det_offsets: Vec<usize> = Vec::with_capacity(m + 1);
-    det_offsets.push(0);
+    // Build sparse gated match edges sorted by (det_idx, slot_idx) using monotonic two-pointer scan.
+    sc.edges.clear();
+    sc.det_offsets.clear();
+    sc.det_offsets.reserve(m + 1);
+    sc.det_offsets.push(0);
 
+    let mut lo = 0usize;
+    let mut hi = 0usize;
     for (i, d) in dets.iter().enumerate() {
-        let lo = slot_s.partition_point(|&s| s < d.s_m - max_match_m);
-        let hi = slot_s.partition_point(|&s| s <= d.s_m + max_match_m);
+        let s_lo = d.s_m - max_match_m;
+        let s_hi = d.s_m + max_match_m;
+        while lo < n && slot_s[lo] < s_lo {
+            lo += 1;
+        }
+        if hi < lo {
+            hi = lo;
+        }
+        while hi < n && slot_s[hi] <= s_hi {
+            hi += 1;
+        }
         for j in lo..hi {
             let ds = d.s_m - slot_s[j];
             let dn = d.n_m;
@@ -131,18 +194,18 @@ pub fn align_sequence(
                 + cfg.weight_cross * dn * dn
                 + cfg.weight_graph * (1.0 - g_score)
                 + cfg.weight_caliper * cal_pen;
-            let gain = spur + slot_skip_costs[j] - match_cost;
-            edges.push(MatchEdge {
-                det_idx: i,
-                slot_idx: j,
+            let gain = spur + slot_skip_cost(&slots[j], cfg) - match_cost;
+            sc.edges.push(MatchEdge {
+                det_idx: i as u32,
+                slot_idx: j as u32,
                 gain,
                 graph_score: g_score as f32,
             });
         }
-        det_offsets.push(edges.len());
+        sc.det_offsets.push(sc.edges.len() as u32);
     }
 
-    let num_edges = edges.len();
+    let num_edges = sc.edges.len();
     if num_edges == 0 {
         return DtwOutput {
             assignments: Vec::new(),
@@ -152,99 +215,133 @@ pub fn align_sequence(
     }
 
     // Forward sparse DP: f_gain[e] = max gain of a strictly increasing chain ending at edge e.
-    let mut f_gain = vec![0.0_f64; num_edges];
-    let mut prev_edge = vec![NONE_EDGE; num_edges];
-    let mut bit_fwd = MaxFenwick::new(n);
+    sc.f_gain.clear();
+    sc.f_gain.resize(num_edges, 0.0);
+    sc.prev_edge.clear();
+    sc.prev_edge.resize(num_edges, NONE_EDGE);
+    sc.bit_vals.clear();
+    sc.bit_vals.resize(n + 1, 0.0);
+    sc.bit_idxs.clear();
+    sc.bit_idxs.resize(n + 1, NONE_EDGE);
 
     let mut opt_gain = 0.0_f64;
     let mut opt_end = NONE_EDGE;
 
     for i in 0..m {
-        let start = det_offsets[i];
-        let end = det_offsets[i + 1];
+        let start = sc.det_offsets[i] as usize;
+        let end = sc.det_offsets[i + 1] as usize;
         if start == end {
             continue;
         }
         for e in start..end {
-            let edge = edges[e];
-            // Strictly smaller slot index j' < edge.slot_idx => prefix [1..=edge.slot_idx].
-            let (best_prev, prev_idx) = bit_fwd.query(edge.slot_idx);
+            let edge = sc.edges[e];
+            let (best_prev, prev_idx) =
+                fenwick_query_with_idx(&sc.bit_vals, &sc.bit_idxs, edge.slot_idx as usize);
             let fg = best_prev + edge.gain;
-            f_gain[e] = fg;
-            prev_edge[e] = prev_idx;
+            sc.f_gain[e] = fg;
+            sc.prev_edge[e] = prev_idx;
             if fg > opt_gain {
                 opt_gain = fg;
-                opt_end = e;
+                opt_end = e as u32;
             }
         }
-        // Commit group i AFTER evaluating all edges for det i (enforces strict i_prev < i).
         for e in start..end {
-            if f_gain[e] > 0.0 {
-                bit_fwd.update(edges[e].slot_idx + 1, f_gain[e], e);
+            let fg = sc.f_gain[e];
+            if fg > 0.0 {
+                fenwick_update_with_idx(
+                    &mut sc.bit_vals,
+                    &mut sc.bit_idxs,
+                    sc.edges[e].slot_idx as usize + 1,
+                    fg,
+                    e as u32,
+                );
             }
         }
     }
 
-    // Backward sparse DP: b_gain[e] = max gain of a strictly increasing chain starting at edge e.
-    let mut b_gain = vec![0.0_f64; num_edges];
-    let mut bit_bwd = MaxFenwick::new(n);
+    // Backward sparse DP: reuse `bit_vals` (value-only, no index array needed).
+    sc.b_gain.clear();
+    sc.b_gain.resize(num_edges, 0.0);
+    sc.bit_vals.fill(0.0);
 
     for i in (0..m).rev() {
-        let start = det_offsets[i];
-        let end = det_offsets[i + 1];
+        let start = sc.det_offsets[i] as usize;
+        let end = sc.det_offsets[i + 1] as usize;
         if start == end {
             continue;
         }
         for e in start..end {
-            let edge = edges[e];
-            // Strictly larger slot index j' > edge.slot_idx => reversed index in [1..=(n - 1 - j)].
-            let rev_query = n - 1 - edge.slot_idx;
-            let (best_next, _) = bit_bwd.query(rev_query);
-            b_gain[e] = edge.gain + best_next;
+            let edge = sc.edges[e];
+            let rev_query = n - 1 - edge.slot_idx as usize;
+            let best_next = fenwick_query_val(&sc.bit_vals, rev_query);
+            sc.b_gain[e] = edge.gain + best_next;
         }
         for e in start..end {
-            if b_gain[e] > 0.0 {
-                let rev_pos = n - edges[e].slot_idx;
-                bit_bwd.update(rev_pos, b_gain[e], e);
+            let bg = sc.b_gain[e];
+            if bg > 0.0 {
+                let rev_pos = n - sc.edges[e].slot_idx as usize;
+                fenwick_update_val(&mut sc.bit_vals, rev_pos, bg);
             }
         }
     }
 
     // Record top-2 full-chain gains per slot for O(1) competing-detection margin lookup.
-    // Tuple: (best_gain, best_edge, second_gain).
-    let mut slot_top2: Vec<(f64, usize, f64)> = vec![(f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY); n];
+    sc.slot_top2.clear();
+    sc.slot_top2
+        .resize(n, (f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
     for e in 0..num_edges {
-        let cg = f_gain[e] + b_gain[e] - edges[e].gain;
-        let sj = edges[e].slot_idx;
-        let entry = &mut slot_top2[sj];
+        let edge = sc.edges[e];
+        let cg = sc.f_gain[e] + sc.b_gain[e] - edge.gain;
+        let entry = &mut sc.slot_top2[edge.slot_idx as usize];
         if cg > entry.0 {
             entry.2 = entry.0;
             entry.0 = cg;
-            entry.1 = e;
+            entry.1 = e as u32;
         } else if cg > entry.2 {
             entry.2 = cg;
         }
     }
 
-    // Backtrack optimal chain of edges.
-    let mut chosen_edges: Vec<usize> = Vec::with_capacity(m.min(n));
+    // Backtrack optimal chain of edges (strictly increasing in both det_idx and slot_idx).
+    sc.chosen_edges.clear();
     let mut cur = opt_end;
     while cur != NONE_EDGE {
-        chosen_edges.push(cur);
-        cur = prev_edge[cur];
+        sc.chosen_edges.push(cur);
+        cur = sc.prev_edge[cur as usize];
     }
-    chosen_edges.reverse();
+    sc.chosen_edges.reverse();
 
-    let mut matched_det = vec![false; m];
-    let mut matched_slot = vec![false; n];
-    let mut assignments = Vec::with_capacity(chosen_edges.len());
+    let chosen_len = sc.chosen_edges.len();
+    let mut assignments = Vec::with_capacity(chosen_len);
+    let mut missing_slot_ids = Vec::with_capacity(n - chosen_len);
+    let mut unmatched_detection_ids = Vec::with_capacity(m - chosen_len);
 
-    for &e_idx in &chosen_edges {
-        let edge = edges[e_idx];
-        let di = edge.det_idx;
-        let sj = edge.slot_idx;
-        matched_det[di] = true;
-        matched_slot[sj] = true;
+    let inv_weight_along = if cfg.weight_along > 0.0 {
+        1.0 / cfg.weight_along
+    } else {
+        0.0
+    };
+
+    let mut next_expected_slot = 0usize;
+    let mut next_expected_det = 0usize;
+
+    for &e_u32 in &sc.chosen_edges {
+        let e_idx = e_u32 as usize;
+        let edge = sc.edges[e_idx];
+        let di = edge.det_idx as usize;
+        let sj = edge.slot_idx as usize;
+
+        while next_expected_slot < sj {
+            missing_slot_ids.push(slots[next_expected_slot].slot_id);
+            next_expected_slot += 1;
+        }
+        next_expected_slot = sj + 1;
+
+        while next_expected_det < di {
+            unmatched_detection_ids.push(dets[next_expected_det].det.detection_id);
+            next_expected_det += 1;
+        }
+        next_expected_det = di + 1;
 
         let d = dets[di];
         let slot = slots[sj];
@@ -252,7 +349,7 @@ pub fn align_sequence(
         let dn = d.n_m;
 
         // 1. Geometric distance margin: d(det_i, slot_second_best) - d(det_i, slot_j).
-        let d_best = libm::sqrt(ds * ds + dn * dn);
+        let d_best = fast_sqrt_f64(ds * ds + dn * dn);
         let mut d_second2 = f64::INFINITY;
         let check_lo = sj.saturating_sub(2);
         let check_hi = (sj + 3).min(n);
@@ -267,35 +364,34 @@ pub fn align_sequence(
             }
         }
         let dist_margin_m = if d_second2.is_finite() {
-            (libm::sqrt(d_second2) - d_best).max(0.0)
+            (fast_sqrt_f64(d_second2) - d_best).max(0.0)
         } else {
             f64::INFINITY
         };
 
         // 2. Exact second-best DP delta excluding edge e_idx = (di, sj).
-        // Alternative A: drop (di, sj) (skip det di and skip slot sj).
         let mut best_alt_gain = opt_gain - edge.gain;
 
-        // Alternative B: match det di to another gated slot k != sj.
-        for alt_e in det_offsets[di]..det_offsets[di + 1] {
+        let alt_start = sc.det_offsets[di] as usize;
+        let alt_end = sc.det_offsets[di + 1] as usize;
+        for alt_e in alt_start..alt_end {
             if alt_e != e_idx {
-                let alt_cg = f_gain[alt_e] + b_gain[alt_e] - edges[alt_e].gain;
+                let alt_cg = sc.f_gain[alt_e] + sc.b_gain[alt_e] - sc.edges[alt_e].gain;
                 if alt_cg > best_alt_gain {
                     best_alt_gain = alt_cg;
                 }
             }
         }
 
-        // Alternative C: match slot sj to another gated detection i' != di.
-        let (top_g, top_e, sec_g) = slot_top2[sj];
-        let alt_slot_g = if top_e != e_idx { top_g } else { sec_g };
+        let (top_g, top_e, sec_g) = sc.slot_top2[sj];
+        let alt_slot_g = if top_e != e_u32 { top_g } else { sec_g };
         if alt_slot_g > best_alt_gain {
             best_alt_gain = alt_slot_g;
         }
 
         let dp_delta = (opt_gain - best_alt_gain).max(0.0);
-        let dp_margin_m = if cfg.weight_along > 0.0 {
-            libm::sqrt(dp_delta / cfg.weight_along)
+        let dp_margin_m = if inv_weight_along > 0.0 {
+            fast_sqrt_f64(dp_delta * inv_weight_along)
         } else {
             dist_margin_m
         };
@@ -333,18 +429,13 @@ pub fn align_sequence(
         });
     }
 
-    let mut missing_slot_ids = Vec::with_capacity(n - chosen_edges.len());
-    for (sj, &used) in matched_slot.iter().enumerate() {
-        if !used {
-            missing_slot_ids.push(slots[sj].slot_id);
-        }
+    while next_expected_slot < n {
+        missing_slot_ids.push(slots[next_expected_slot].slot_id);
+        next_expected_slot += 1;
     }
-
-    let mut unmatched_detection_ids = Vec::with_capacity(m - chosen_edges.len());
-    for (di, &used) in matched_det.iter().enumerate() {
-        if !used {
-            unmatched_detection_ids.push(dets[di].det.detection_id);
-        }
+    while next_expected_det < m {
+        unmatched_detection_ids.push(dets[next_expected_det].det.detection_id);
+        next_expected_det += 1;
     }
 
     DtwOutput {

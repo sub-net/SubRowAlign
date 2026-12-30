@@ -1,10 +1,10 @@
-//! Stage 1 — 1D along-track RANSAC + 2D SE(2) Kabsch closed-form RANSAC
-//! with MLESAC scoring, strided pre-filtering, trimmed least-squares refinement,
-//! and deterministic SplitMix64 sampling.
+//! Stage 1 — Fast 1D Hough/KDE shift voting + 2D SE(2) line-slope / Kabsch RANSAC
+//! with MLESAC scoring, trimmed least-squares refinement, and deterministic SplitMix64 sampling.
 
 use alloc::vec::Vec;
 
 use crate::frame::{abs_f64, RowCoord, RowFrame};
+use crate::math::{fast_sincos_f64, fast_sqrt_f64};
 use crate::types::{AlignConfig, PlantingSlot, TrunkDetection};
 
 /// Deterministic SplitMix64 PRNG for reproducible RANSAC sampling.
@@ -59,10 +59,11 @@ impl Se2Transform {
 
     #[inline]
     pub fn from_angle_translation(theta_rad: f64, tx_m: f64, ty_m: f64) -> Self {
+        let (sin_t, cos_t) = fast_sincos_f64(theta_rad);
         Self {
             theta_rad,
-            cos_t: libm::cos(theta_rad),
-            sin_t: libm::sin(theta_rad),
+            cos_t,
+            sin_t,
             tx_m,
             ty_m,
         }
@@ -92,13 +93,37 @@ pub struct Stage1Estimate {
     pub use_se2: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct DetItem {
     x_m: f64,
     y_m: f64,
     s_raw: f64,
     n_raw: f64,
     caliper_m: f32,
+}
+
+/// Reusable scratch buffers for zero-allocation-churn Stage 1 estimation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RansacScratch {
+    items: Vec<DetItem>,
+    cand_1d: Vec<DetItem>,
+    cand_se2: Vec<DetItem>,
+    rot_cand: Vec<DetItem>,
+    residuals: Vec<f64>,
+    pairs: Vec<(usize, usize, f64)>,
+}
+
+impl RansacScratch {
+    pub(crate) fn with_capacity(dets_cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(dets_cap),
+            cand_1d: Vec::with_capacity(dets_cap),
+            cand_se2: Vec::with_capacity(dets_cap),
+            rot_cand: Vec::with_capacity(dets_cap),
+            residuals: Vec::with_capacity(dets_cap),
+            pairs: Vec::with_capacity(dets_cap),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -163,27 +188,42 @@ fn inlier_reward(
     }
 }
 
-fn build_strided_subsample(cand: &[DetItem], max_samples: usize) -> Vec<DetItem> {
-    if cand.len() <= max_samples || max_samples < 2 {
-        return cand.to_vec();
+/// Fills a fixed-capacity stack subsample with evenly strided items from `cand`.
+#[inline]
+fn fill_strided_subsample<const MAX: usize>(cand: &[DetItem], out: &mut [DetItem; MAX]) -> usize {
+    let n = cand.len();
+    if n <= MAX {
+        out[..n].copy_from_slice(cand);
+        return n;
     }
-    let mut sub = Vec::with_capacity(max_samples);
-    let last = cand.len() - 1;
-    let denom = max_samples - 1;
-    for k in 0..max_samples {
+    let last = n - 1;
+    let denom = MAX - 1;
+    for (k, dst) in out.iter_mut().enumerate() {
         let idx = (k * last) / denom;
-        sub.push(cand[idx]);
+        *dst = cand[idx];
     }
-    sub
+    MAX
 }
 
-/// Runs Stage 1 (1D along-track RANSAC + 2D SE(2) Kabsch RANSAC with trimmed LS refinement).
+/// Runs Stage 1 (1D Hough/RANSAC + 2D SE(2) line-slope/Kabsch RANSAC with trimmed LS refinement).
 pub fn estimate_row_transform(
     frame: &RowFrame,
     detections: &[TrunkDetection],
     raw_coords: &[RowCoord],
     cfg: &AlignConfig,
     spacing_m: f64,
+) -> Stage1Estimate {
+    let mut scratch = RansacScratch::with_capacity(detections.len());
+    estimate_row_transform_with_scratch(frame, detections, raw_coords, cfg, spacing_m, &mut scratch)
+}
+
+pub(crate) fn estimate_row_transform_with_scratch(
+    frame: &RowFrame,
+    detections: &[TrunkDetection],
+    raw_coords: &[RowCoord],
+    cfg: &AlignConfig,
+    spacing_m: f64,
+    sc: &mut RansacScratch,
 ) -> Stage1Estimate {
     if detections.is_empty() {
         return Stage1Estimate {
@@ -201,9 +241,10 @@ pub fn estimate_row_transform(
         0.25 * spacing_m
     };
 
-    let mut items: Vec<DetItem> = Vec::with_capacity(detections.len());
+    sc.items.clear();
+    sc.items.reserve(detections.len());
     for (det, rc) in detections.iter().zip(raw_coords.iter()) {
-        items.push(DetItem {
+        sc.items.push(DetItem {
             x_m: det.x_m,
             y_m: det.y_m,
             s_raw: rc.along_track_m,
@@ -211,16 +252,35 @@ pub fn estimate_row_transform(
             caliper_m: det.caliper_m,
         });
     }
-    items.sort_by(|a, b| a.s_raw.total_cmp(&b.s_raw));
+    sc.items.sort_by(|a, b| a.s_raw.total_cmp(&b.s_raw));
 
     let mut rng = SplitMix64::new(cfg.seed);
 
-    // Part A: 1D along-track RANSAC (known row, zero rotation).
-    let (shift_1d, score_1d) = run_1d_ransac(frame, &items, cfg, inlier_tol_m, &mut rng);
+    // Part A: Fast O(M) 1D Hough shift histogram + top-K exact MLESAC + trimmed LS.
+    let (shift_1d, score_1d) = run_1d_hough_and_refine(frame, cfg, inlier_tol_m, sc);
 
-    // Part B: 2D SE(2) Kabsch RANSAC + trimmed least squares.
-    let se2_candidate = if cfg.enable_se2_ransac && items.len() >= 4 {
-        run_se2_ransac(frame, &items, cfg, spacing_m, inlier_tol_m, shift_1d, score_1d, &mut rng)
+    // Fast zero-skew exit for straight/jittered rows when 1D already explains >= 80% of all
+    // detections with negligible cross-track slope (< 0.002 rad).
+    let skip_se2 = if !cfg.enable_se2_ransac || sc.items.len() < 4 {
+        true
+    } else if score_1d.inliers * 10 >= sc.items.len() * 8 && frame.max_chord_dev_m() <= 0.15 {
+        estimate_inlier_cross_slope(frame, &sc.cand_1d, shift_1d, inlier_tol_m) < 0.002
+    } else {
+        false
+    };
+
+    // Part B: 2D SE(2) line-slope + un-rotated 1D Hough + trimmed Kabsch LS (+ 2-pt fallback).
+    let se2_candidate = if !skip_se2 {
+        run_se2_ransac(
+            frame,
+            cfg,
+            spacing_m,
+            inlier_tol_m,
+            shift_1d,
+            score_1d,
+            &mut rng,
+            sc,
+        )
     } else {
         None
     };
@@ -229,12 +289,12 @@ pub fn estimate_row_transform(
 
     if let Some((se2_xf, score_se2)) = se2_candidate {
         let rms_1d = if score_1d.inliers > 0 {
-            libm::sqrt(score_1d.residual_sum / score_1d.inliers as f64)
+            fast_sqrt_f64(score_1d.residual_sum / score_1d.inliers as f64)
         } else {
             f64::INFINITY
         };
         let rms_se2 = if score_se2.inliers > 0 {
-            libm::sqrt(score_se2.residual_sum / score_se2.inliers as f64)
+            fast_sqrt_f64(score_se2.residual_sum / score_se2.inliers as f64)
         } else {
             f64::INFINITY
         };
@@ -242,8 +302,8 @@ pub fn estimate_row_transform(
         let use_se2 = score_se2.inliers > score_1d.inliers
             || (score_se2.inliers == score_1d.inliers
                 && score_se2.inliers >= 6
-                && abs_f64(se2_xf.theta_rad) >= 0.003
-                && rms_se2 < 0.85 * rms_1d);
+                && rms_se2 < 0.85 * rms_1d
+                && (abs_f64(se2_xf.theta_rad) >= 0.003 || !frame.is_straight()));
 
         if use_se2 {
             let mid_s = 0.5 * frame.total_length_m();
@@ -271,93 +331,263 @@ pub fn estimate_row_transform(
     }
 }
 
-fn run_1d_ransac(
+/// Computes `|dn/ds|` OLS slope across 1D inliers to detect zero-skew straight rows in O(M).
+fn estimate_inlier_cross_slope(
     frame: &RowFrame,
-    items: &[DetItem],
+    cand: &[DetItem],
+    delta_s: f64,
+    tol: f64,
+) -> f64 {
+    let slots = frame.slots();
+    let slot_s = frame.slot_s();
+    let n = slot_s.len();
+    let mut j = 0usize;
+    let mut cnt = 0.0_f64;
+    let mut sum_s = 0.0_f64;
+    let mut sum_n = 0.0_f64;
+    let mut sum_ss = 0.0_f64;
+    let mut sum_sn = 0.0_f64;
+
+    for d in cand {
+        let s_pred = d.s_raw + delta_s;
+        while j + 1 < n && slot_s[j + 1] < s_pred {
+            j += 1;
+        }
+        let mut best_j = j;
+        let mut best_err = abs_f64(s_pred - slot_s[j]);
+        if j + 1 < n {
+            let err_next = abs_f64(s_pred - slot_s[j + 1]);
+            if err_next < best_err {
+                best_err = err_next;
+                best_j = j + 1;
+            }
+        }
+        if best_err <= tol && !slots[best_j].is_expected_empty() {
+            cnt += 1.0;
+            sum_s += d.s_raw;
+            sum_n += d.n_raw;
+            sum_ss += d.s_raw * d.s_raw;
+            sum_sn += d.s_raw * d.n_raw;
+        }
+    }
+    if cnt < 4.0 {
+        return f64::INFINITY;
+    }
+    let var_s = sum_ss - (sum_s * sum_s) / cnt;
+    if var_s <= 1e-6 {
+        return 0.0;
+    }
+    let cov_sn = sum_sn - (sum_s * sum_n) / cnt;
+    abs_f64(cov_sn / var_s)
+}
+
+/// Stack-allocated O(M) 1D Hough shift histogram voter.
+///
+/// Accumulates caliper-weighted votes for `delta_s = slot_s[j] - d.s_raw` within
+/// `[-max_shift, +max_shift]` via a monotonic two-pointer scan (zero binary searches,
+/// zero heap allocations) and extracts up to `K` distinct peak shifts.
+fn hough_top_1d_shifts<const K: usize>(
+    slots: &[PlantingSlot],
+    slot_s: &[f64],
+    cand: &[DetItem],
+    max_shift: f64,
+    inlier_tol_m: f64,
+    caliper_sigma_m: f64,
+    out_peaks: &mut [(f64, f64); K],
+) -> usize {
+    if cand.is_empty() || max_shift <= 0.0 {
+        out_peaks[0] = (0.0, 1.0);
+        return 1;
+    }
+
+    const MAX_BINS: usize = 256;
+    let span = 2.0 * max_shift;
+    let target_bin_w = (0.45 * inlier_tol_m).max(span / (MAX_BINS as f64 - 2.0));
+    let num_bins = ((span / target_bin_w) as usize + 1).clamp(4, MAX_BINS);
+    let inv_bin_w = (num_bins as f64) / span;
+
+    let mut hist_w = [0.0_f32; MAX_BINS];
+    let mut hist_ds = [0.0_f64; MAX_BINS];
+
+    let inv_cal_sigma = if caliper_sigma_m > 0.0 {
+        1.0 / caliper_sigma_m
+    } else {
+        0.0
+    };
+
+    // Use up to 72 evenly strided detections (all detections when <= 72) for O(M) voting.
+    let m = cand.len();
+    let sample_cnt = m.min(72);
+    let n = slot_s.len();
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+
+    for sample_idx in 0..sample_cnt {
+        let idx = if sample_cnt == m {
+            sample_idx
+        } else {
+            (sample_idx * (m - 1)) / (sample_cnt - 1)
+        };
+        let d = cand[idx];
+        let s_min = d.s_raw - max_shift;
+        let s_max = d.s_raw + max_shift;
+
+        while lo < n && slot_s[lo] < s_min {
+            lo += 1;
+        }
+        if hi < lo {
+            hi = lo;
+        }
+        while hi < n && slot_s[hi] <= s_max {
+            hi += 1;
+        }
+
+        let det_has_cal = inv_cal_sigma > 0.0 && d.caliper_m.is_finite() && d.caliper_m > 0.0;
+        let det_cal = d.caliper_m as f64;
+
+        for j in lo..hi {
+            let slot = &slots[j];
+            if slot.is_expected_empty() {
+                continue;
+            }
+            let ds = slot_s[j] - d.s_raw;
+            let bf = (ds + max_shift) * inv_bin_w;
+            let b = (bf as usize).min(num_bins - 1);
+
+            let w: f32 = if det_has_cal && slot.has_valid_caliper() {
+                let z = abs_f64(det_cal - slot.prior_caliper_m as f64) * inv_cal_sigma;
+                if z <= 1.5 {
+                    1.45
+                } else if z <= 2.5 {
+                    1.0
+                } else {
+                    0.75
+                }
+            } else {
+                1.0
+            };
+
+            hist_w[b] += w;
+            hist_ds[b] += (w as f64) * ds;
+        }
+    }
+
+    // Extract top-K distinct local peaks using 2-adjacent-bin window sums so peaks
+    // straddling a bin boundary are never split or lost.
+    let mut top_len = 0usize;
+    let merge_tol = 0.65 * inlier_tol_m;
+
+    for b in 0..num_bins {
+        let w0 = hist_w[b];
+        let w1 = if b + 1 < num_bins { hist_w[b + 1] } else { 0.0 };
+        let pair_w = w0 + w1;
+        if pair_w <= 0.0 {
+            continue;
+        }
+        let pair_ds = hist_ds[b] + if b + 1 < num_bins { hist_ds[b + 1] } else { 0.0 };
+        let centroid_ds = (pair_ds / pair_w as f64).clamp(-max_shift, max_shift);
+        insert_top_shift(out_peaks, &mut top_len, centroid_ds, pair_w as f64, merge_tol);
+    }
+
+    if top_len == 0 {
+        out_peaks[0] = (0.0, 0.0);
+        top_len = 1;
+    }
+    top_len
+}
+
+fn run_1d_hough_and_refine(
+    frame: &RowFrame,
     cfg: &AlignConfig,
     inlier_tol_m: f64,
-    rng: &mut SplitMix64,
+    sc: &mut RansacScratch,
 ) -> (f64, Score) {
     let slots = frame.slots();
     let slot_s = frame.slot_s();
-    let cand: Vec<DetItem> = items
-        .iter()
-        .copied()
-        .filter(|d| abs_f64(d.n_raw) <= cfg.max_cross_track_m)
-        .collect();
 
-    if cand.is_empty() {
+    sc.cand_1d.clear();
+    sc.cand_1d.reserve(sc.items.len());
+    for &d in &sc.items {
+        if abs_f64(d.n_raw) <= cfg.max_cross_track_m {
+            sc.cand_1d.push(d);
+        }
+    }
+
+    if sc.cand_1d.is_empty() {
         return (0.0, Score::zero());
     }
 
     let mut best_shift = 0.0_f64;
-    let mut best_score = score_1d_shift(slots, slot_s, &cand, 0.0, inlier_tol_m, cfg);
+    let mut best_score = score_1d_shift(slots, slot_s, &sc.cand_1d, 0.0, inlier_tol_m, cfg);
 
-    if cand.len() <= 24 && slot_s.len() <= 64 {
-        for d in &cand {
-            let lo = slot_s.partition_point(|&s| s < d.s_raw - cfg.max_shift_m);
-            let hi = slot_s.partition_point(|&s| s <= d.s_raw + cfg.max_shift_m);
-            for &s_j in &slot_s[lo..hi] {
-                let delta_s = s_j - d.s_raw;
-                let sc = score_1d_shift(slots, slot_s, &cand, delta_s, inlier_tol_m, cfg);
-                if sc.is_better_than(best_score) {
-                    best_score = sc;
+    if cfg.max_shift_m > 0.0 {
+        if sc.cand_1d.len() <= 20 && slot_s.len() <= 48 {
+            // Tiny-row exact sweep.
+            for d in &sc.cand_1d {
+                let lo = slot_s.partition_point(|&s| s < d.s_raw - cfg.max_shift_m);
+                let hi = slot_s.partition_point(|&s| s <= d.s_raw + cfg.max_shift_m);
+                for &s_j in &slot_s[lo..hi] {
+                    let delta_s = s_j - d.s_raw;
+                    let score = score_1d_shift(slots, slot_s, &sc.cand_1d, delta_s, inlier_tol_m, cfg);
+                    if score.is_better_than(best_score) {
+                        best_score = score;
+                        best_shift = delta_s;
+                    }
+                }
+            }
+        } else {
+            let mut peaks = [(0.0_f64, -1.0_f64); 12];
+            let peak_len = hough_top_1d_shifts(
+                slots,
+                slot_s,
+                &sc.cand_1d,
+                cfg.max_shift_m,
+                inlier_tol_m,
+                cfg.caliper_sigma_m,
+                &mut peaks,
+            );
+            for &(delta_s, _) in &peaks[..peak_len] {
+                let score = score_1d_shift(slots, slot_s, &sc.cand_1d, delta_s, inlier_tol_m, cfg);
+                if score.is_better_than(best_score) {
+                    best_score = score;
                     best_shift = delta_s;
                 }
             }
         }
-    } else {
-        // Fast strided pre-filter (<= 32 pts), then exact full MLESAC on top distinct candidates.
-        let sub = build_strided_subsample(&cand, 32);
-        let iters = (cfg.ransac_iterations as usize).clamp(32, 96);
-        let mut top: [(f64, f64); 6] = [(0.0, -1.0); 6]; // (delta_s, sub_mlesac)
-        let zero_sub = score_1d_shift(slots, slot_s, &sub, 0.0, inlier_tol_m, cfg).mlesac;
-        top[0] = (0.0, zero_sub);
-        let mut top_len = 1usize;
-
-        for _ in 0..iters {
-            let d = sub[rng.gen_range(sub.len())];
-            let lo = slot_s.partition_point(|&s| s < d.s_raw - cfg.max_shift_m);
-            let hi = slot_s.partition_point(|&s| s <= d.s_raw + cfg.max_shift_m);
-            if lo >= hi {
-                continue;
-            }
-            let j = lo + rng.gen_range(hi - lo);
-            let delta_s = slot_s[j] - d.s_raw;
-            let sub_mlesac = score_1d_shift(slots, slot_s, &sub, delta_s, inlier_tol_m, cfg).mlesac;
-
-            insert_top_shift(&mut top, &mut top_len, delta_s, sub_mlesac, 0.5 * inlier_tol_m);
-        }
-
-        for &(delta_s, _) in &top[..top_len] {
-            let sc = score_1d_shift(slots, slot_s, &cand, delta_s, inlier_tol_m, cfg);
-            if sc.is_better_than(best_score) {
-                best_score = sc;
-                best_shift = delta_s;
-            }
-        }
     }
 
-    // Trimmed least-squares refinement (2 passes).
-    let mut residuals: Vec<f64> = Vec::with_capacity(cand.len());
+    // Trimmed least-squares refinement (up to 2 passes, O(M) trimming).
     for _ in 0..2 {
-        residuals.clear();
-        collect_1d_inlier_residuals(slots, slot_s, &cand, best_shift, inlier_tol_m, &mut residuals);
-        if residuals.is_empty() {
+        sc.residuals.clear();
+        collect_1d_inlier_residuals(
+            slots,
+            slot_s,
+            &sc.cand_1d,
+            best_shift,
+            inlier_tol_m,
+            &mut sc.residuals,
+        );
+        if sc.residuals.is_empty() {
             break;
         }
-        residuals.sort_by(|a, b| abs_f64(*a).total_cmp(&abs_f64(*b)));
-        let keep = if residuals.len() >= 10 {
-            (residuals.len() * 9) / 10
+        let keep = if sc.residuals.len() >= 10 {
+            (sc.residuals.len() * 9) / 10
         } else {
-            residuals.len()
+            sc.residuals.len()
         };
-        let mean_delta: f64 = residuals[..keep].iter().sum::<f64>() / keep as f64;
+        if keep < sc.residuals.len() {
+            sc.residuals
+                .select_nth_unstable_by(keep, |a, b| abs_f64(*a).total_cmp(&abs_f64(*b)));
+        }
+        let mean_delta: f64 = sc.residuals[..keep].iter().sum::<f64>() / keep as f64;
+        if abs_f64(mean_delta) < 1e-5 {
+            break;
+        }
         let refined = (best_shift + mean_delta).clamp(-cfg.max_shift_m, cfg.max_shift_m);
-        let sc = score_1d_shift(slots, slot_s, &cand, refined, inlier_tol_m, cfg);
-        if sc.is_better_than(best_score) || sc.inliers >= best_score.inliers {
+        let score = score_1d_shift(slots, slot_s, &sc.cand_1d, refined, inlier_tol_m, cfg);
+        if score.is_better_than(best_score) || score.inliers >= best_score.inliers {
             best_shift = refined;
-            best_score = sc;
+            best_score = score;
         }
     }
 
@@ -372,7 +602,6 @@ fn insert_top_shift<const K: usize>(
     score: f64,
     merge_tol: f64,
 ) {
-    // Replace existing nearby bucket if better.
     for item in &mut top[..*top_len] {
         if abs_f64(item.0 - delta_s) <= merge_tol {
             if score > item.1 {
@@ -518,41 +747,97 @@ fn collect_1d_inlier_residuals(
     }
 }
 
+/// Runs trimmed 2D Kabsch least-squares refinement (up to `max_iters` passes) in place.
+#[allow(clippy::too_many_arguments)]
+fn refine_se2_kabsch(
+    frame: &RowFrame,
+    cand: &[DetItem],
+    best_xf: &mut Se2Transform,
+    best_score: &mut Score,
+    inlier_tol_m: f64,
+    cfg: &AlignConfig,
+    max_iters: usize,
+    pairs: &mut Vec<(usize, usize, f64)>,
+) {
+    let slots = frame.slots();
+    let max_skew = cfg.max_heading_skew_rad;
+    for _ in 0..max_iters {
+        pairs.clear();
+        collect_se2_inlier_pairs(
+            frame,
+            cand,
+            *best_xf,
+            inlier_tol_m,
+            cfg.max_cross_track_m,
+            pairs,
+        );
+        if pairs.len() < 2 {
+            break;
+        }
+        let keep = if pairs.len() >= 10 {
+            (pairs.len() * 9) / 10
+        } else {
+            pairs.len()
+        };
+        if keep < pairs.len() {
+            pairs.select_nth_unstable_by(keep, |a, b| a.2.total_cmp(&b.2));
+        }
+        if let Some(refined) = kabsch_2d_pairs(cand, slots, &pairs[..keep], max_skew) {
+            let dtheta = abs_f64(refined.theta_rad - best_xf.theta_rad);
+            let dtrans = abs_f64(refined.tx_m - best_xf.tx_m) + abs_f64(refined.ty_m - best_xf.ty_m);
+            let score = score_se2(frame, cand, refined, inlier_tol_m, cfg);
+            if score.is_better_than(*best_score) {
+                *best_xf = refined;
+                *best_score = score;
+            }
+            if dtheta < 1e-6 && dtrans < 1e-4 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_se2_ransac(
     frame: &RowFrame,
-    items: &[DetItem],
     cfg: &AlignConfig,
     spacing_m: f64,
     inlier_tol_m: f64,
     shift_1d: f64,
     score_1d: Score,
     rng: &mut SplitMix64,
+    sc: &mut RansacScratch,
 ) -> Option<(Se2Transform, Score)> {
     let slots = frame.slots();
     let slot_s = frame.slot_s();
     let row_len = frame.total_length_m();
     let max_skew = cfg.max_heading_skew_rad;
-    let cos_max_skew = libm::cos(max_skew);
+    let (sin_max_skew, cos_max_skew) = fast_sincos_f64(max_skew);
     let tan_max_skew = libm::tan(max_skew.min(1.4));
-    let max_raw_n = cfg.max_cross_track_m + row_len * libm::sin(max_skew) + cfg.max_shift_m;
+    let max_raw_n = cfg.max_cross_track_m + row_len * sin_max_skew + cfg.max_shift_m;
 
-    let cand: Vec<DetItem> = items
-        .iter()
-        .copied()
-        .filter(|d| abs_f64(d.n_raw) <= max_raw_n)
-        .collect();
+    sc.cand_se2.clear();
+    sc.cand_se2.reserve(sc.items.len());
+    for &d in &sc.items {
+        if abs_f64(d.n_raw) <= max_raw_n {
+            sc.cand_se2.push(d);
+        }
+    }
 
-    if cand.len() < 4 {
+    if sc.cand_se2.len() < 4 {
         return None;
     }
 
     let min_baseline = (0.15 * row_len).clamp(spacing_m, 40.0).min(0.6 * row_len);
-    let sub = build_strided_subsample(&cand, 28);
+    let mut sub_arr = [DetItem::default(); 36];
+    let sub_len = fill_strided_subsample(&sc.cand_se2, &mut sub_arr);
+    let sub = &sub_arr[..sub_len];
 
     // Initialize best SE(2) candidate from the 1D translation model.
     let mid_s = 0.5 * row_len;
-    let (_, _, mid_tx, mid_ty) = frame.sample_at_s(mid_s);
+    let (mx, my, mid_tx, mid_ty) = frame.sample_at_s(mid_s);
     let mut best_xf = Se2Transform {
         theta_rad: 0.0,
         cos_t: 1.0,
@@ -562,15 +847,14 @@ fn run_se2_ransac(
     };
     let mut best_score = score_1d;
 
-    // Fast Path 1: O(M) robust cross-track line-slope heading pre-estimator.
-    // Detects linear cross-track ramp n(s) ≈ intercept + slope * s induced by heading skew,
-    // un-rotates the subsample, and sweeps candidate along-track shifts in microseconds.
+    // Fast Path 1: O(M) robust cross-track line-slope heading pre-estimator -> single un-rotation
+    // -> O(M) 1D Hough shift voting -> top-3 exact SE(2) scoring -> trimmed Kabsch LS refinement.
     let mut best_slope = 0.0_f64;
     let mut best_intercept = 0.0_f64;
     let mut best_line_inliers = 0usize;
     let slope_tol = cfg.max_cross_track_m.min(0.45);
 
-    for _ in 0..24 {
+    for _ in 0..32 {
         let mut a = rng.gen_range(sub.len());
         let mut b = rng.gen_range(sub.len());
         if a == b {
@@ -589,7 +873,7 @@ fn run_se2_ransac(
         }
         let intercept = sub[a].n_raw - slope * sub[a].s_raw;
         let mut count = 0usize;
-        for d in &sub {
+        for d in sub {
             if abs_f64(d.n_raw - (intercept + slope * d.s_raw)) <= slope_tol {
                 count += 1;
             }
@@ -604,122 +888,204 @@ fn run_se2_ransac(
     let search_window_s = cfg.max_shift_m + row_len * (1.0 - cos_max_skew) + 0.5;
 
     if best_line_inliers >= 4 && abs_f64(best_slope) > 1e-4 {
-        // Refine (best_slope, best_intercept) via 1-pass OLS over all line inliers in `cand`
-        // so heading estimate is accurate to ~0.01 deg across the full row length.
-        let mut sum_w = 0.0_f64;
-        let mut sum_s = 0.0_f64;
-        let mut sum_n = 0.0_f64;
-        for d in &cand {
-            if abs_f64(d.n_raw - (best_intercept + best_slope * d.s_raw)) <= slope_tol {
-                sum_w += 1.0;
-                sum_s += d.s_raw;
-                sum_n += d.n_raw;
-            }
-        }
-        if sum_w >= 4.0 {
-            let mean_s = sum_s / sum_w;
-            let mean_n = sum_n / sum_w;
-            let mut var_s = 0.0_f64;
-            let mut cov_sn = 0.0_f64;
-            for d in &cand {
-                if abs_f64(d.n_raw - (best_intercept + best_slope * d.s_raw)) <= slope_tol {
-                    let ds = d.s_raw - mean_s;
-                    let dn = d.n_raw - mean_n;
-                    var_s += ds * ds;
-                    cov_sn += ds * dn;
+        // 2-pass trimmed OLS over all line inliers in `cand_se2` (suppresses laterally offset posts).
+        for &ols_tol in &[slope_tol, slope_tol.min(0.24)] {
+            let mut sum_w = 0.0_f64;
+            let mut sum_s = 0.0_f64;
+            let mut sum_n = 0.0_f64;
+            for d in &sc.cand_se2 {
+                if abs_f64(d.n_raw - (best_intercept + best_slope * d.s_raw)) <= ols_tol {
+                    sum_w += 1.0;
+                    sum_s += d.s_raw;
+                    sum_n += d.n_raw;
                 }
             }
-            if var_s > 1e-6 {
-                best_slope = cov_sn / var_s;
-                best_intercept = mean_n - best_slope * mean_s;
+            if sum_w >= 6.0 {
+                let mean_s = sum_s / sum_w;
+                let mean_n = sum_n / sum_w;
+                let mut var_s = 0.0_f64;
+                let mut cov_sn = 0.0_f64;
+                for d in &sc.cand_se2 {
+                    if abs_f64(d.n_raw - (best_intercept + best_slope * d.s_raw)) <= ols_tol {
+                        let ds = d.s_raw - mean_s;
+                        let dn = d.n_raw - mean_n;
+                        var_s += ds * ds;
+                        cov_sn += ds * dn;
+                    }
+                }
+                if var_s > 1e-6 {
+                    best_slope = cov_sn / var_s;
+                    best_intercept = mean_n - best_slope * mean_s;
+                }
             }
         }
 
         let theta_est = libm::atan(-best_slope).clamp(-max_skew, max_skew);
-        let cos_e = libm::cos(theta_est);
-        let sin_e = libm::sin(theta_est);
-        let (mx, my, mtx, mty) = frame.sample_at_s(mid_s);
-        let mnx = -mty;
-        let mny = mtx;
+        let (sin_e, cos_e) = fast_sincos_f64(theta_est);
+        let mnx = -mid_ty;
+        let mny = mid_tx;
         let n_at_mid = best_intercept + best_slope * mid_s;
 
         // Base SE(2) rotating around row midpoint and cancelling cross-track offset at midpoint.
         let base_tx = mx - (cos_e * mx - sin_e * my) - n_at_mid * mnx;
         let base_ty = my - (sin_e * mx + cos_e * my) - n_at_mid * mny;
 
-        // Project 3 anchor detections from `sub` after un-rotation and collect all distinct shift buckets.
-        let mut top_shifts: [(f64, f64); 12] = [(0.0, -1.0); 12];
-        let mut top_len = 0usize;
+        // Un-rotate and project ALL `cand_se2` ONCE into 1D row coordinates!
+        sc.rot_cand.clear();
+        sc.rot_cand.reserve(sc.cand_se2.len());
+        let corridor_tol = cfg.max_cross_track_m * 1.35;
+        let use_chord_fast = frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15;
 
-        for &anchor_idx in &[sub.len() / 4, sub.len() / 2, (sub.len() * 3) / 4] {
-            let da = sub[anchor_idx];
-            let ax = cos_e * da.x_m - sin_e * da.y_m + base_tx;
-            let ay = sin_e * da.x_m + cos_e * da.y_m + base_ty;
-            let s_a = frame.project_unchecked(ax, ay).along_track_m;
-            let u_lo = slot_s.partition_point(|&s| s < s_a - search_window_s);
-            let u_hi = slot_s.partition_point(|&s| s <= s_a + search_window_s);
-            for &su in &slot_s[u_lo..u_hi] {
-                let ds = su - s_a;
+        if use_chord_fast {
+            let (ax0, ay0, tx0, ty0) = frame.chord_basis();
+            let a_ux = cos_e * tx0 + sin_e * ty0;
+            let a_uy = -sin_e * tx0 + cos_e * ty0;
+            let b_u = (base_tx - ax0) * tx0 + (base_ty - ay0) * ty0;
+            let b_n = -(base_tx - ax0) * ty0 + (base_ty - ay0) * tx0;
+
+            for &d in &sc.cand_se2 {
+                let n_rot = -a_uy * d.x_m + a_ux * d.y_m + b_n;
+                if abs_f64(n_rot) <= corridor_tol {
+                    let s_rot = a_ux * d.x_m + a_uy * d.y_m + b_u;
+                    sc.rot_cand.push(DetItem {
+                        s_raw: s_rot,
+                        n_raw: n_rot,
+                        ..d
+                    });
+                }
+            }
+        } else {
+            let mut hint = 0usize;
+            for &d in &sc.cand_se2 {
+                let ax = cos_e * d.x_m - sin_e * d.y_m + base_tx;
+                let ay = sin_e * d.x_m + cos_e * d.y_m + base_ty;
+                let proj = frame.project_unchecked_hinted(ax, ay, &mut hint);
+                if abs_f64(proj.cross_track_m) <= corridor_tol {
+                    sc.rot_cand.push(DetItem {
+                        s_raw: proj.along_track_m,
+                        n_raw: proj.cross_track_m,
+                        ..d
+                    });
+                }
+            }
+        }
+
+        if !sc.rot_cand.is_empty() {
+            // Almost sorted already -> O(M) adaptive sort.
+            sc.rot_cand.sort_by(|a, b| a.s_raw.total_cmp(&b.s_raw));
+
+            // O(M) 1D Hough histogram voting over all un-rotated detections!
+            let mut hough_peaks = [(0.0_f64, -1.0_f64); 12];
+            let peak_len = hough_top_1d_shifts(
+                slots,
+                slot_s,
+                &sc.rot_cand,
+                search_window_s,
+                inlier_tol_m,
+                cfg.caliper_sigma_m,
+                &mut hough_peaks,
+            );
+
+            // Rank the top 1D peaks using fast 1D MLESAC, keep top 3 for exact 2D SE(2) evaluation.
+            let mut top3: [(f64, f64); 3] = [(0.0, -1.0); 3];
+            let mut top3_len = 0usize;
+            for &(ds, _) in &hough_peaks[..peak_len] {
+                let s1d = score_1d_shift(slots, slot_s, &sc.rot_cand, ds, inlier_tol_m, cfg);
+                insert_top_shift(&mut top3, &mut top3_len, ds, s1d.mlesac, 0.5 * inlier_tol_m);
+            }
+
+            for &(ds, _) in &top3[..top3_len] {
                 let xf = Se2Transform {
                     theta_rad: theta_est,
                     cos_t: cos_e,
                     sin_t: sin_e,
-                    tx_m: base_tx + ds * mtx,
-                    ty_m: base_ty + ds * mty,
+                    tx_m: base_tx + ds * mid_tx,
+                    ty_m: base_ty + ds * mid_ty,
                 };
-                let sc_sub = score_se2(frame, &sub, xf, inlier_tol_m, cfg).mlesac;
-                insert_top_shift(&mut top_shifts, &mut top_len, ds, sc_sub, 0.5 * inlier_tol_m);
-            }
-        }
-
-        for &(ds, _) in &top_shifts[..top_len] {
-            let xf = Se2Transform {
-                theta_rad: theta_est,
-                cos_t: cos_e,
-                sin_t: sin_e,
-                tx_m: base_tx + ds * mtx,
-                ty_m: base_ty + ds * mty,
-            };
-            let sc = score_se2(frame, &cand, xf, inlier_tol_m, cfg);
-            if sc.is_better_than(best_score) {
-                best_score = sc;
-                best_xf = xf;
+                let score = score_se2(frame, &sc.cand_se2, xf, inlier_tol_m, cfg);
+                if score.is_better_than(best_score) {
+                    best_score = score;
+                    best_xf = xf;
+                }
             }
         }
     }
 
-    // Fast Path 2: Strided 2-point Kabsch SE(2) RANSAC (skip if Fast Path 1 / 1D already has >= 75% inliers).
-    // Handles curved rows or high-outlier regimes where linear slope pre-estimation is insufficient.
-    let need_2pt_ransac = best_score.inliers * 4 < cand.len() * 3;
+    // Refine Fast Path 1 / 1D consensus via trimmed 2D Kabsch LS *before* deciding if
+    // the slower 2-point RANSAC fallback is needed (critical for curved & torture rows).
+    if best_score.inliers >= 2 {
+        refine_se2_kabsch(
+            frame,
+            &sc.cand_se2,
+            &mut best_xf,
+            &mut best_score,
+            inlier_tol_m,
+            cfg,
+            3,
+            &mut sc.pairs,
+        );
+    }
+
+    // On curved rows, an arc-length shift `ds` couples with rigid heading `dtheta ≈ kappa * ds`.
+    // Sliding the locked curved-row model by integer slot multiples `k * spacing_m` along the
+    // polyline disambiguates circular-arc periodic aliases via row-end boundaries & caliper MLESAC.
+    if best_score.inliers >= 4 && frame.max_chord_dev_m() > 0.15 && cfg.max_shift_m > 0.5 * spacing_m
+    {
+        disambiguate_curved_arc_aliases(
+            frame,
+            &sc.cand_se2,
+            &mut best_xf,
+            &mut best_score,
+            spacing_m,
+            inlier_tol_m,
+            cfg,
+            &mut sc.pairs,
+        );
+    }
+
+    // Fast Path 2: Strided 2-point Kabsch SE(2) RANSAC fallback when Fast Path 1 + Kabsch
+    // did not reach strong consensus (< 60% of candidate detections or < 6 inliers).
+    let need_2pt_ransac = best_score.inliers * 10 < sc.cand_se2.len() * 6 || best_score.inliers < 6;
     if need_2pt_ransac {
+        let prev_inliers = best_score.inliers;
+        let prev_mlesac = best_score.mlesac;
         let dist_tol = 2.5 * inlier_tol_m;
         let num_pairs = (cfg.ransac_iterations as usize / 16).clamp(12, 20);
-        let mut best_sub_inliers = score_se2_fast_count(frame, &sub, best_xf, inlier_tol_m, cfg.max_cross_track_m);
+        let mut best_sub_inliers = score_se2_fast_count(
+            frame,
+            sub,
+            best_xf,
+            inlier_tol_m,
+            cfg.max_cross_track_m,
+        );
+        let is_curved = frame.max_chord_dev_m() > 0.15;
 
         for _ in 0..num_pairs {
-            let mut idx_a = rng.gen_range(cand.len());
-            let mut idx_b = rng.gen_range(cand.len());
+            let mut idx_a = rng.gen_range(sc.cand_se2.len());
+            let mut idx_b = rng.gen_range(sc.cand_se2.len());
             for _ in 0..6 {
-                if idx_a != idx_b && abs_f64(cand[idx_b].s_raw - cand[idx_a].s_raw) >= min_baseline {
+                if idx_a != idx_b
+                    && abs_f64(sc.cand_se2[idx_b].s_raw - sc.cand_se2[idx_a].s_raw) >= min_baseline
+                {
                     break;
                 }
-                idx_a = rng.gen_range(cand.len());
-                idx_b = rng.gen_range(cand.len());
+                idx_a = rng.gen_range(sc.cand_se2.len());
+                idx_b = rng.gen_range(sc.cand_se2.len());
             }
             if idx_a == idx_b {
                 continue;
             }
-            if cand[idx_a].s_raw > cand[idx_b].s_raw {
+            if sc.cand_se2[idx_a].s_raw > sc.cand_se2[idx_b].s_raw {
                 core::mem::swap(&mut idx_a, &mut idx_b);
             }
 
-            let da = cand[idx_a];
-            let db = cand[idx_b];
+            let da = sc.cand_se2[idx_a];
+            let db = sc.cand_se2[idx_b];
             let ds_ab = db.s_raw - da.s_raw;
             let dqx = db.x_m - da.x_m;
             let dqy = db.y_m - da.y_m;
             let d_det2 = dqx * dqx + dqy * dqy;
-            let d_det = libm::sqrt(d_det2);
+            let d_det = fast_sqrt_f64(d_det2);
             if d_det < 0.5 * spacing_m {
                 continue;
             }
@@ -730,7 +1096,10 @@ fn run_se2_ransac(
                 continue;
             }
 
-            let v_window = row_len * (1.0 - cos_max_skew) + dist_tol + 0.2;
+            let mut v_window = row_len * (1.0 - cos_max_skew) + dist_tol + 0.2;
+            if is_curved {
+                v_window += ds_ab * 0.08;
+            }
             let d_min = (d_det - dist_tol).max(0.0);
             let d_max = d_det + dist_tol;
             let d_min2 = d_min * d_min;
@@ -754,7 +1123,6 @@ fn run_se2_ransac(
                         continue;
                     }
 
-                    // Trig-free 2-point Kabsch (no atan2/cos/sin in inner loop).
                     let Some(xf) = kabsch_2d_pair_fast(
                         da.x_m,
                         da.y_m,
@@ -771,15 +1139,15 @@ fn run_se2_ransac(
 
                     let sub_cnt = score_se2_fast_count(
                         frame,
-                        &sub,
+                        sub,
                         xf,
                         inlier_tol_m,
                         cfg.max_cross_track_m,
                     );
                     if sub_cnt + 2 >= best_sub_inliers {
-                        let sc = score_se2(frame, &cand, xf, inlier_tol_m, cfg);
-                        if sc.is_better_than(best_score) {
-                            best_score = sc;
+                        let score = score_se2(frame, &sc.cand_se2, xf, inlier_tol_m, cfg);
+                        if score.is_better_than(best_score) {
+                            best_score = score;
                             best_xf = Se2Transform {
                                 theta_rad: libm::atan2(xf.sin_t, xf.cos_t),
                                 ..xf
@@ -792,43 +1160,133 @@ fn run_se2_ransac(
                 }
             }
         }
+
+        if best_score.inliers > prev_inliers || best_score.mlesac > prev_mlesac + 1e-9 {
+            refine_se2_kabsch(
+                frame,
+                &sc.cand_se2,
+                &mut best_xf,
+                &mut best_score,
+                inlier_tol_m,
+                cfg,
+                3,
+                &mut sc.pairs,
+            );
+            if best_score.inliers >= 4
+                && frame.max_chord_dev_m() > 0.15
+                && cfg.max_shift_m > 0.5 * spacing_m
+            {
+                disambiguate_curved_arc_aliases(
+                    frame,
+                    &sc.cand_se2,
+                    &mut best_xf,
+                    &mut best_score,
+                    spacing_m,
+                    inlier_tol_m,
+                    cfg,
+                    &mut sc.pairs,
+                );
+            }
+        }
     }
 
     if best_score.inliers < 2 {
         return None;
     }
 
-    // Trimmed 2D Kabsch least-squares refinement (3 iterations).
-    let mut pairs: Vec<(usize, usize, f64)> = Vec::with_capacity(cand.len());
-    for _ in 0..3 {
-        pairs.clear();
-        collect_se2_inlier_pairs(
-            frame,
-            &cand,
-            best_xf,
-            inlier_tol_m,
-            cfg.max_cross_track_m,
-            &mut pairs,
-        );
-        if pairs.len() < 2 {
-            break;
+    Some((best_xf, best_score))
+}
+
+/// Computes a jitter-resistant unit tangent at arc-length `s` using a chord of span `2 * half_win`.
+#[inline]
+fn smoothed_tangent_at_s(frame: &RowFrame, s: f64, half_win: f64) -> (f64, f64) {
+    let row_len = frame.total_length_m();
+    let s0 = (s - half_win).max(0.0);
+    let s1 = (s + half_win).min(row_len);
+    if s1 - s0 <= 1e-6 {
+        let (_, _, tx, ty) = frame.sample_at_s(s);
+        return (tx, ty);
+    }
+    let (x0, y0, _, _) = frame.sample_at_s(s0);
+    let (x1, y1, _, _) = frame.sample_at_s(s1);
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let norm = fast_sqrt_f64(dx * dx + dy * dy);
+    if norm > 1e-9 {
+        (dx / norm, dy / norm)
+    } else {
+        let (_, _, tx, ty) = frame.sample_at_s(s);
+        (tx, ty)
+    }
+}
+
+/// Disambiguates integer-slot periodic aliases on curved rows by sliding `best_xf` rigidly along
+/// the polyline by `k * spacing_m` (coupling translation and heading rotation along the arc).
+#[allow(clippy::too_many_arguments)]
+fn disambiguate_curved_arc_aliases(
+    frame: &RowFrame,
+    cand: &[DetItem],
+    best_xf: &mut Se2Transform,
+    best_score: &mut Score,
+    spacing_m: f64,
+    inlier_tol_m: f64,
+    cfg: &AlignConfig,
+    pairs: &mut Vec<(usize, usize, f64)>,
+) {
+    let row_len = frame.total_length_m();
+    let mid_s = 0.5 * row_len;
+    let half_win = (0.12 * row_len).clamp(4.0, 20.0);
+    let (mx, my, _, _) = frame.sample_at_s(mid_s);
+    let (mtx, mty) = smoothed_tangent_at_s(frame, mid_s, half_win);
+    let (bmx, bmy) = best_xf.apply(mx, my);
+    let base_shift = frame.project_unchecked(bmx, bmy).along_track_m - mid_s;
+    let limit = cfg.max_shift_m + spacing_m;
+    let k_min = (((-limit - base_shift) / spacing_m) as isize - 1).max(-20);
+    let k_max = (((limit - base_shift) / spacing_m) as isize + 1).min(20);
+    let max_skew = cfg.max_heading_skew_rad;
+    let base_xf = *best_xf;
+    let mut improved = false;
+
+    for k in k_min..=k_max {
+        if k == 0 {
+            continue;
         }
-        pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let keep = if pairs.len() >= 10 {
-            (pairs.len() * 9) / 10
-        } else {
-            pairs.len()
+        let ds = (k as f64) * spacing_m;
+        let dst_s = (mid_s + ds).clamp(0.0, row_len);
+        let (dx, dy, _, _) = frame.sample_at_s(dst_s);
+        let (dtx, dty) = smoothed_tangent_at_s(frame, dst_s, half_win);
+        let dtheta = libm::atan2(mtx * dty - mty * dtx, mtx * dtx + mty * dty);
+        let new_theta = base_xf.theta_rad + dtheta;
+        if abs_f64(new_theta) > max_skew + 1e-4 {
+            continue;
+        }
+        // Compose rigid arc-slide S (mapping (mx,my,mtx,mty) -> (dx,dy,dtx,dty)) on top of base_xf:
+        // p'' = R(dtheta) * (p' - m) + d = R(new_theta) * p + R(dtheta)*(base_t - m) + d.
+        let (sd, cd) = fast_sincos_f64(dtheta);
+        let (sn, cn) = fast_sincos_f64(new_theta);
+        let bx = base_xf.tx_m - mx;
+        let by = base_xf.ty_m - my;
+        let tx = dx + (cd * bx - sd * by);
+        let ty = dy + (sd * bx + cd * by);
+        let xf_slid = Se2Transform {
+            theta_rad: new_theta.clamp(-max_skew, max_skew),
+            cos_t: cn,
+            sin_t: sn,
+            tx_m: tx,
+            ty_m: ty,
         };
-        if let Some(refined) = kabsch_2d_pairs(&cand, slots, &pairs[..keep], max_skew) {
-            let sc = score_se2(frame, &cand, refined, inlier_tol_m, cfg);
-            if sc.is_better_than(best_score) {
-                best_xf = refined;
-                best_score = sc;
-            }
+
+        let score = score_se2(frame, cand, xf_slid, inlier_tol_m, cfg);
+        if score.is_better_than(*best_score) {
+            *best_score = score;
+            *best_xf = xf_slid;
+            improved = true;
         }
     }
 
-    Some((best_xf, best_score))
+    if improved {
+        refine_se2_kabsch(frame, cand, best_xf, best_score, inlier_tol_m, cfg, 3, pairs);
+    }
 }
 
 /// Trig-free closed-form 2D Kabsch SE(2) from 2 correspondences `(qa, qb) -> (pa, pb)`.
@@ -857,7 +1315,7 @@ fn kabsch_2d_pair_fast(
     if r2 < 1e-18 || c <= 0.0 {
         return None;
     }
-    let inv_r = 1.0 / libm::sqrt(r2);
+    let inv_r = 1.0 / fast_sqrt_f64(r2);
     let cos_t = c * inv_r;
     if cos_t < cos_max_skew {
         return None;
@@ -873,7 +1331,7 @@ fn kabsch_2d_pair_fast(
     let ty = pmy - (sin_t * qmx + cos_t * qmy);
 
     Some(Se2Transform {
-        theta_rad: 0.0, // Filled with atan2 only if accepted.
+        theta_rad: 0.0,
         cos_t,
         sin_t,
         tx_m: tx,
@@ -924,8 +1382,7 @@ fn kabsch_2d_pairs(
         return None;
     }
     let theta = libm::atan2(s, c).clamp(-max_skew, max_skew);
-    let cos_t = libm::cos(theta);
-    let sin_t = libm::sin(theta);
+    let (sin_t, cos_t) = fast_sincos_f64(theta);
     let tx = pmx - (cos_t * qmx - sin_t * qmy);
     let ty = pmy - (sin_t * qmx + cos_t * qmy);
 
@@ -936,6 +1393,42 @@ fn kabsch_2d_pairs(
         tx_m: tx,
         ty_m: ty,
     })
+}
+
+/// Locates the nearest slot index to `(qx, qy)` starting from running pointer `j`.
+#[inline(always)]
+fn advance_nearest_slot_2d(slots: &[PlantingSlot], qx: f64, qy: f64, j: &mut usize) -> usize {
+    let n = slots.len();
+    let mut idx = *j;
+    let mut cur_d2 = {
+        let dx = qx - slots[idx].x_m;
+        let dy = qy - slots[idx].y_m;
+        dx * dx + dy * dy
+    };
+    while idx + 1 < n {
+        let dx = qx - slots[idx + 1].x_m;
+        let dy = qy - slots[idx + 1].y_m;
+        let next_d2 = dx * dx + dy * dy;
+        if next_d2 <= cur_d2 {
+            idx += 1;
+            cur_d2 = next_d2;
+        } else {
+            break;
+        }
+    }
+    while idx > 0 {
+        let dx = qx - slots[idx - 1].x_m;
+        let dy = qy - slots[idx - 1].y_m;
+        let prev_d2 = dx * dx + dy * dy;
+        if prev_d2 < cur_d2 {
+            idx -= 1;
+            cur_d2 = prev_d2;
+        } else {
+            break;
+        }
+    }
+    *j = idx;
+    idx
 }
 
 /// Ultra-fast inlier counter on a strided subsample for 2-point SE(2) pre-filtering.
@@ -951,50 +1444,71 @@ fn score_se2_fast_count(
     let sty = frame.slot_ty();
     let n = slots.len();
 
+    if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
+        let slot_u = frame.slot_chord_u();
+        let (ax0, ay0, tx0, ty0) = frame.chord_basis();
+        let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
+        let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
+        let b_u = (xf.tx_m - ax0) * tx0 + (xf.ty_m - ay0) * ty0;
+        let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
+        let approx_n_gate = max_cross_track_m + 0.20;
+
+        let mut j = 0usize;
+        let mut inliers = 0usize;
+        let mut last_slot: Option<usize> = None;
+
+        for d in sub {
+            let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
+            if abs_f64(n_approx) > approx_n_gate {
+                continue;
+            }
+            let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
+            while j + 1 < n && slot_u[j + 1] < u_q {
+                j += 1;
+            }
+            while j > 0 && slot_u[j] > u_q {
+                j -= 1;
+            }
+            let best_j = if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                j + 1
+            } else {
+                j
+            };
+            let (qx, qy) = xf.apply(d.x_m, d.y_m);
+            let dx = qx - slots[best_j].x_m;
+            let dy = qy - slots[best_j].y_m;
+            let ds = dx * stx[best_j] + dy * sty[best_j];
+            let dn = -sty[best_j] * dx + stx[best_j] * dy;
+            if abs_f64(ds) <= inlier_tol_m
+                && abs_f64(dn) <= max_cross_track_m
+                && !slots[best_j].is_expected_empty()
+                && last_slot != Some(best_j)
+            {
+                inliers += 1;
+                last_slot = Some(best_j);
+            }
+        }
+        return inliers;
+    }
+
     let mut j = 0usize;
     let mut inliers = 0usize;
     let mut last_slot: Option<usize> = None;
 
     for d in sub {
         let (qx, qy) = xf.apply(d.x_m, d.y_m);
-        let mut cur_d2 = {
-            let dx = qx - slots[j].x_m;
-            let dy = qy - slots[j].y_m;
-            dx * dx + dy * dy
-        };
-        while j + 1 < n {
-            let dx = qx - slots[j + 1].x_m;
-            let dy = qy - slots[j + 1].y_m;
-            let next_d2 = dx * dx + dy * dy;
-            if next_d2 <= cur_d2 {
-                j += 1;
-                cur_d2 = next_d2;
-            } else {
-                break;
-            }
-        }
-        while j > 0 {
-            let dx = qx - slots[j - 1].x_m;
-            let dy = qy - slots[j - 1].y_m;
-            let prev_d2 = dx * dx + dy * dy;
-            if prev_d2 < cur_d2 {
-                j -= 1;
-                cur_d2 = prev_d2;
-            } else {
-                break;
-            }
-        }
-        let dx = qx - slots[j].x_m;
-        let dy = qy - slots[j].y_m;
-        let ds = dx * stx[j] + dy * sty[j];
-        let dn = -sty[j] * dx + stx[j] * dy;
+        let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);
+        let dx = qx - slots[best_j].x_m;
+        let dy = qy - slots[best_j].y_m;
+        let ds = dx * stx[best_j] + dy * sty[best_j];
+        let dn = -sty[best_j] * dx + stx[best_j] * dy;
         if abs_f64(ds) <= inlier_tol_m
             && abs_f64(dn) <= max_cross_track_m
-            && !slots[j].is_expected_empty()
-            && last_slot != Some(j)
+            && !slots[best_j].is_expected_empty()
+            && last_slot != Some(best_j)
         {
             inliers += 1;
-            last_slot = Some(j);
+            last_slot = Some(best_j);
         }
     }
     inliers
@@ -1028,70 +1542,108 @@ fn score_se2(
     let mut last_err2 = f64::INFINITY;
     let mut last_reward = 0.0_f64;
 
-    for d in cand {
-        let (qx, qy) = xf.apply(d.x_m, d.y_m);
+    if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
+        let slot_u = frame.slot_chord_u();
+        let (ax0, ay0, tx0, ty0) = frame.chord_basis();
+        let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
+        let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
+        let b_u = (xf.tx_m - ax0) * tx0 + (xf.ty_m - ay0) * ty0;
+        let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
+        let approx_n_gate = cfg.max_cross_track_m + 0.20;
 
-        let mut cur_d2 = {
-            let dx = qx - slots[j].x_m;
-            let dy = qy - slots[j].y_m;
-            dx * dx + dy * dy
-        };
-        while j + 1 < n {
-            let dx = qx - slots[j + 1].x_m;
-            let dy = qy - slots[j + 1].y_m;
-            let next_d2 = dx * dx + dy * dy;
-            if next_d2 <= cur_d2 {
+        for d in cand {
+            let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
+            if abs_f64(n_approx) > approx_n_gate {
+                continue;
+            }
+            let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
+            while j + 1 < n && slot_u[j + 1] < u_q {
                 j += 1;
-                cur_d2 = next_d2;
-            } else {
-                break;
             }
-        }
-        while j > 0 {
-            let dx = qx - slots[j - 1].x_m;
-            let dy = qy - slots[j - 1].y_m;
-            let prev_d2 = dx * dx + dy * dy;
-            if prev_d2 < cur_d2 {
+            while j > 0 && slot_u[j] > u_q {
                 j -= 1;
-                cur_d2 = prev_d2;
-            } else {
-                break;
             }
-        }
+            let best_j = if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                j + 1
+            } else {
+                j
+            };
 
-        let dx = qx - slots[j].x_m;
-        let dy = qy - slots[j].y_m;
-        let ds = dx * stx[j] + dy * sty[j];
-        let dn = -sty[j] * dx + stx[j] * dy;
+            let (qx, qy) = xf.apply(d.x_m, d.y_m);
+            let dx = qx - slots[best_j].x_m;
+            let dy = qy - slots[best_j].y_m;
+            let ds = dx * stx[best_j] + dy * sty[best_j];
+            let dn = -sty[best_j] * dx + stx[best_j] * dy;
 
-        if abs_f64(ds) <= inlier_tol_m
-            && abs_f64(dn) <= cfg.max_cross_track_m
-            && !slots[j].is_expected_empty()
-        {
-            let err2 = ds * ds + dn * dn;
-            let rew = inlier_reward(
-                ds,
-                dn,
-                inv_tol2,
-                inv_max_n2,
-                d.caliper_m,
-                &slots[j],
-                inv_cal_sigma,
-            );
-            if last_slot == Some(j) {
-                if rew > last_reward {
-                    mlesac += rew - last_reward;
-                    residual_sum += err2 - last_err2;
+            if abs_f64(ds) <= inlier_tol_m
+                && abs_f64(dn) <= cfg.max_cross_track_m
+                && !slots[best_j].is_expected_empty()
+            {
+                let err2 = ds * ds + dn * dn;
+                let rew = inlier_reward(
+                    ds,
+                    dn,
+                    inv_tol2,
+                    inv_max_n2,
+                    d.caliper_m,
+                    &slots[best_j],
+                    inv_cal_sigma,
+                );
+                if last_slot == Some(best_j) {
+                    if rew > last_reward {
+                        mlesac += rew - last_reward;
+                        residual_sum += err2 - last_err2;
+                        last_reward = rew;
+                        last_err2 = err2;
+                    }
+                } else {
+                    inliers += 1;
+                    mlesac += rew;
+                    residual_sum += err2;
+                    last_slot = Some(best_j);
                     last_reward = rew;
                     last_err2 = err2;
                 }
-            } else {
-                inliers += 1;
-                mlesac += rew;
-                residual_sum += err2;
-                last_slot = Some(j);
-                last_reward = rew;
-                last_err2 = err2;
+            }
+        }
+    } else {
+        for d in cand {
+            let (qx, qy) = xf.apply(d.x_m, d.y_m);
+            let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);
+            let dx = qx - slots[best_j].x_m;
+            let dy = qy - slots[best_j].y_m;
+            let ds = dx * stx[best_j] + dy * sty[best_j];
+            let dn = -sty[best_j] * dx + stx[best_j] * dy;
+
+            if abs_f64(ds) <= inlier_tol_m
+                && abs_f64(dn) <= cfg.max_cross_track_m
+                && !slots[best_j].is_expected_empty()
+            {
+                let err2 = ds * ds + dn * dn;
+                let rew = inlier_reward(
+                    ds,
+                    dn,
+                    inv_tol2,
+                    inv_max_n2,
+                    d.caliper_m,
+                    &slots[best_j],
+                    inv_cal_sigma,
+                );
+                if last_slot == Some(best_j) {
+                    if rew > last_reward {
+                        mlesac += rew - last_reward;
+                        residual_sum += err2 - last_err2;
+                        last_reward = rew;
+                        last_err2 = err2;
+                    }
+                } else {
+                    inliers += 1;
+                    mlesac += rew;
+                    residual_sum += err2;
+                    last_slot = Some(best_j);
+                    last_reward = rew;
+                    last_err2 = err2;
+                }
             }
         }
     }
@@ -1120,57 +1672,84 @@ fn collect_se2_inlier_pairs(
     let mut last_slot: Option<usize> = None;
     let mut last_err2 = f64::INFINITY;
 
+    if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
+        let slot_u = frame.slot_chord_u();
+        let (ax0, ay0, tx0, ty0) = frame.chord_basis();
+        let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
+        let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
+        let b_u = (xf.tx_m - ax0) * tx0 + (xf.ty_m - ay0) * ty0;
+        let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
+        let approx_n_gate = max_cross_track_m + 0.20;
+
+        for (i, d) in cand.iter().enumerate() {
+            let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
+            if abs_f64(n_approx) > approx_n_gate {
+                continue;
+            }
+            let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
+            while j + 1 < n && slot_u[j + 1] < u_q {
+                j += 1;
+            }
+            while j > 0 && slot_u[j] > u_q {
+                j -= 1;
+            }
+            let best_j = if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                j + 1
+            } else {
+                j
+            };
+
+            let (qx, qy) = xf.apply(d.x_m, d.y_m);
+            let dx = qx - slots[best_j].x_m;
+            let dy = qy - slots[best_j].y_m;
+            let ds = dx * stx[best_j] + dy * sty[best_j];
+            let dn = -sty[best_j] * dx + stx[best_j] * dy;
+
+            if abs_f64(ds) <= inlier_tol_m
+                && abs_f64(dn) <= max_cross_track_m
+                && !slots[best_j].is_expected_empty()
+            {
+                let err2 = ds * ds + dn * dn;
+                if last_slot == Some(best_j) {
+                    if err2 < last_err2 {
+                        if let Some(last) = out.last_mut() {
+                            *last = (i, best_j, err2);
+                        }
+                        last_err2 = err2;
+                    }
+                } else {
+                    out.push((i, best_j, err2));
+                    last_slot = Some(best_j);
+                    last_err2 = err2;
+                }
+            }
+        }
+        return;
+    }
+
     for (i, d) in cand.iter().enumerate() {
         let (qx, qy) = xf.apply(d.x_m, d.y_m);
-
-        let mut cur_d2 = {
-            let dx = qx - slots[j].x_m;
-            let dy = qy - slots[j].y_m;
-            dx * dx + dy * dy
-        };
-        while j + 1 < n {
-            let dx = qx - slots[j + 1].x_m;
-            let dy = qy - slots[j + 1].y_m;
-            let next_d2 = dx * dx + dy * dy;
-            if next_d2 <= cur_d2 {
-                j += 1;
-                cur_d2 = next_d2;
-            } else {
-                break;
-            }
-        }
-        while j > 0 {
-            let dx = qx - slots[j - 1].x_m;
-            let dy = qy - slots[j - 1].y_m;
-            let prev_d2 = dx * dx + dy * dy;
-            if prev_d2 < cur_d2 {
-                j -= 1;
-                cur_d2 = prev_d2;
-            } else {
-                break;
-            }
-        }
-
-        let dx = qx - slots[j].x_m;
-        let dy = qy - slots[j].y_m;
-        let ds = dx * stx[j] + dy * sty[j];
-        let dn = -sty[j] * dx + stx[j] * dy;
+        let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);
+        let dx = qx - slots[best_j].x_m;
+        let dy = qy - slots[best_j].y_m;
+        let ds = dx * stx[best_j] + dy * sty[best_j];
+        let dn = -sty[best_j] * dx + stx[best_j] * dy;
 
         if abs_f64(ds) <= inlier_tol_m
             && abs_f64(dn) <= max_cross_track_m
-            && !slots[j].is_expected_empty()
+            && !slots[best_j].is_expected_empty()
         {
             let err2 = ds * ds + dn * dn;
-            if last_slot == Some(j) {
+            if last_slot == Some(best_j) {
                 if err2 < last_err2 {
                     if let Some(last) = out.last_mut() {
-                        *last = (i, j, err2);
+                        *last = (i, best_j, err2);
                     }
                     last_err2 = err2;
                 }
             } else {
-                out.push((i, j, err2));
-                last_slot = Some(j);
+                out.push((i, best_j, err2));
+                last_slot = Some(best_j);
                 last_err2 = err2;
             }
         }

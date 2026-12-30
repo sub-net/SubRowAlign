@@ -37,11 +37,13 @@ jobs:
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path benchmarks/Cargo.toml --all-targets -- -D warnings
       - name: cargo test --locked --workspace
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo test --locked --workspace --no-fail-fast
+          cargo test --locked --manifest-path benchmarks/Cargo.toml --no-fail-fast
       - name: CLI and C99 FFI smoke
         run: |
           set -euo pipefail
@@ -95,3 +97,8 @@ jobs:
           done
           (cd "${dist}" && sha256sum -c SHA256SUMS)
           rm -rf "${dist}"
+      - name: Comparative benchmarks (release)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo run --locked --release --manifest-path benchmarks/Cargo.toml

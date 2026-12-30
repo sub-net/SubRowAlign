@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sub_rowalign_core::{
-    align_row, AlignConfig, OdomStep, PlantingSlot, Pose2D, PoseStd, SeeTreeConfig, SeeTreeFilter,
-    TrunkDetection,
+    align_row, align_row_with_scratch, AlignConfig, OdomStep, PlantingSlot, Pose2D, PoseStd,
+    RowAlignWorkspace, SeeTreeConfig, SeeTreeFilter, TrunkDetection,
 };
 
 use crate::sim::{generate_row, observe_local_trunks, Rng, RowSimConfig};
@@ -14,17 +14,51 @@ use crate::sim::{generate_row, observe_local_trunks, Rng, RowSimConfig};
 pub const BATCH_GATE_MS: f64 = 150.0;
 pub const SEETREE_STEP_GATE_MS: f64 = 1.0;
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LatencyStats {
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+}
+
+fn compute_stats(samples: &mut [f64]) -> LatencyStats {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let min_ms = samples[0];
+    let max_ms = samples[n - 1];
+    let p50_ms = samples[n / 2];
+    let p95_idx = (((n - 1) as f64) * 0.95).ceil() as usize;
+    let p95_ms = samples[p95_idx.min(n - 1)];
+    let mean_ms = samples.iter().sum::<f64>() / (n as f64);
+    LatencyStats {
+        min_ms,
+        p50_ms,
+        p95_ms,
+        max_ms,
+        mean_ms,
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct BenchReport {
     pub batch_total_slots: usize,
     pub batch_rows: usize,
     pub batch_median_ms: f64,
+    pub batch_stats: LatencyStats,
+    pub batch_slots_per_sec: f64,
+    pub batch_workspace_median_ms: f64,
+    pub batch_workspace_stats: LatencyStats,
+    pub batch_workspace_slots_per_sec: f64,
     pub batch_gate_ms: f64,
     pub batch_passed: bool,
     pub seetree_particles: usize,
     pub seetree_visible_trunks: usize,
     pub seetree_steps: usize,
     pub seetree_mean_step_ms: f64,
+    pub seetree_step_stats: LatencyStats,
+    pub seetree_steps_per_sec: f64,
     pub seetree_gate_ms: f64,
     pub seetree_passed: bool,
     pub all_passed: bool,
@@ -93,8 +127,41 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         black_box(total_assigned);
         batch_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
-    batch_times_ms.sort_by(|a, b| a.total_cmp(b));
-    let batch_median_ms = batch_times_ms[batch_times_ms.len() / 2];
+    let batch_stats = compute_stats(&mut batch_times_ms);
+    let batch_median_ms = batch_stats.p50_ms;
+    let batch_slots_per_sec = if batch_median_ms > 0.0 {
+        (total_slots as f64) / (batch_median_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    // 1b. Same 100-row orchard reusing a single RowAlignWorkspace across rows.
+    let mut ws = RowAlignWorkspace::with_capacity(200, 220);
+    for (slots, dets) in &rows_data {
+        let res = align_row_with_scratch(black_box(slots), black_box(dets), black_box(&cfg), &mut ws)
+            .map_err(|e| format!("bench batch workspace warmup failed: {e}"))?;
+        black_box(res.assignments.len());
+    }
+    let mut batch_ws_times_ms = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        let mut total_assigned = 0usize;
+        for (slots, dets) in &rows_data {
+            let res =
+                align_row_with_scratch(black_box(slots), black_box(dets), black_box(&cfg), &mut ws)
+                    .map_err(|e| format!("bench batch workspace failed: {e}"))?;
+            total_assigned += res.assignments.len();
+        }
+        black_box(total_assigned);
+        batch_ws_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let batch_workspace_stats = compute_stats(&mut batch_ws_times_ms);
+    let batch_workspace_median_ms = batch_workspace_stats.p50_ms;
+    let batch_workspace_slots_per_sec = if batch_workspace_median_ms > 0.0 {
+        (total_slots as f64) / (batch_workspace_median_ms / 1000.0)
+    } else {
+        0.0
+    };
 
     // 2. Online SeeTree particle filter: 512 particles, 8 visible trunks per step.
     let mut map_slots = Vec::with_capacity(1000);
@@ -147,13 +214,22 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         black_box(pf.update(black_box(obs)));
     }
 
+    let mut step_times_ms = Vec::with_capacity(measured_steps);
     let t0 = Instant::now();
     for (odom, obs) in step_inputs.iter().skip(warmup_steps) {
+        let ts = Instant::now();
         pf.predict(black_box(*odom));
         black_box(pf.update(black_box(obs)));
+        step_times_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let seetree_mean_step_ms = elapsed_ms / (measured_steps as f64);
+    let seetree_step_stats = compute_stats(&mut step_times_ms);
+    let seetree_steps_per_sec = if seetree_mean_step_ms > 0.0 {
+        1000.0 / seetree_mean_step_ms
+    } else {
+        0.0
+    };
 
     let batch_passed = batch_median_ms < BATCH_GATE_MS;
     let seetree_passed = seetree_mean_step_ms < SEETREE_STEP_GATE_MS;
@@ -162,12 +238,19 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         batch_total_slots: total_slots,
         batch_rows: rows_data.len(),
         batch_median_ms,
+        batch_stats,
+        batch_slots_per_sec,
+        batch_workspace_median_ms,
+        batch_workspace_stats,
+        batch_workspace_slots_per_sec,
         batch_gate_ms: BATCH_GATE_MS,
         batch_passed,
         seetree_particles: 512,
         seetree_visible_trunks: 8,
         seetree_steps: measured_steps,
         seetree_mean_step_ms,
+        seetree_step_stats,
+        seetree_steps_per_sec,
         seetree_gate_ms: SEETREE_STEP_GATE_MS,
         seetree_passed,
         all_passed: batch_passed && seetree_passed,
