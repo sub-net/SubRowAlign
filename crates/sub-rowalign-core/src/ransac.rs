@@ -1,9 +1,10 @@
 //! Stage 1 — 1D along-track RANSAC + 2D SE(2) Kabsch closed-form RANSAC
-//! with MLESAC scoring, trimmed least-squares refinement, and deterministic SplitMix64 sampling.
+//! with MLESAC scoring, strided pre-filtering, trimmed least-squares refinement,
+//! and deterministic SplitMix64 sampling.
 
 use alloc::vec::Vec;
 
-use crate::frame::{RowCoord, RowFrame};
+use crate::frame::{abs_f64, RowCoord, RowFrame};
 use crate::types::{AlignConfig, PlantingSlot, TrunkDetection};
 
 /// Deterministic SplitMix64 PRNG for reproducible RANSAC sampling.
@@ -67,7 +68,7 @@ impl Se2Transform {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
         (
             self.cos_t * x - self.sin_t * y + self.tx_m,
@@ -130,29 +131,50 @@ impl Score {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn inlier_reward(
     ds: f64,
     dn: f64,
-    tol: f64,
-    max_n: f64,
+    inv_tol2: f64,
+    inv_max_n2: f64,
     det_cal: f32,
     slot: &PlantingSlot,
-    cal_sigma: f64,
+    inv_cal_sigma: f64,
 ) -> f64 {
-    let geom_norm2 = ((ds * ds) / (tol * tol) + (dn * dn) / (max_n * max_n)).min(1.5);
-    let cal_norm2 = if det_cal.is_finite()
+    let g = ds * ds * inv_tol2 + dn * dn * inv_max_n2;
+    let geom_norm2 = if g < 1.5 { g } else { 1.5 };
+    let cal_norm2 = if inv_cal_sigma > 0.0
+        && det_cal.is_finite()
         && det_cal > 0.0
         && slot.has_valid_caliper()
-        && cal_sigma > 0.0
     {
-        let z = (libm::fabs(det_cal as f64 - slot.prior_caliper_m as f64) / cal_sigma).min(2.5);
-        let zn = z / 2.5;
+        let diff = abs_f64(det_cal as f64 - slot.prior_caliper_m as f64) * inv_cal_sigma;
+        let z = if diff < 2.5 { diff } else { 2.5 };
+        let zn = z * 0.4; // z / 2.5
         zn * zn
     } else {
         0.0
     };
-    (1.0 - 0.35 * geom_norm2 - 0.30 * cal_norm2).max(0.1)
+    let r = 1.0 - 0.35 * geom_norm2 - 0.30 * cal_norm2;
+    if r > 0.1 {
+        r
+    } else {
+        0.1
+    }
+}
+
+fn build_strided_subsample(cand: &[DetItem], max_samples: usize) -> Vec<DetItem> {
+    if cand.len() <= max_samples || max_samples < 2 {
+        return cand.to_vec();
+    }
+    let mut sub = Vec::with_capacity(max_samples);
+    let last = cand.len() - 1;
+    let denom = max_samples - 1;
+    for k in 0..max_samples {
+        let idx = (k * last) / denom;
+        sub.push(cand[idx]);
+    }
+    sub
 }
 
 /// Runs Stage 1 (1D along-track RANSAC + 2D SE(2) Kabsch RANSAC with trimmed LS refinement).
@@ -179,7 +201,6 @@ pub fn estimate_row_transform(
         0.25 * spacing_m
     };
 
-    // Build detection list sorted by raw along-track coordinate s_raw.
     let mut items: Vec<DetItem> = Vec::with_capacity(detections.len());
     for (det, rc) in detections.iter().zip(raw_coords.iter()) {
         items.push(DetItem {
@@ -199,7 +220,7 @@ pub fn estimate_row_transform(
 
     // Part B: 2D SE(2) Kabsch RANSAC + trimmed least squares.
     let se2_candidate = if cfg.enable_se2_ransac && items.len() >= 4 {
-        run_se2_ransac(frame, &items, cfg, spacing_m, inlier_tol_m, &mut rng)
+        run_se2_ransac(frame, &items, cfg, spacing_m, inlier_tol_m, shift_1d, score_1d, &mut rng)
     } else {
         None
     };
@@ -218,12 +239,10 @@ pub fn estimate_row_transform(
             f64::INFINITY
         };
 
-        // Adopt SE(2) when it explains strictly more inliers, OR on a row with >= 6 inliers
-        // when it significantly reduces residual RMS with a non-trivial heading angle.
         let use_se2 = score_se2.inliers > score_1d.inliers
             || (score_se2.inliers == score_1d.inliers
                 && score_se2.inliers >= 6
-                && libm::fabs(se2_xf.theta_rad) >= 0.003
+                && abs_f64(se2_xf.theta_rad) >= 0.003
                 && rms_se2 < 0.85 * rms_1d);
 
         if use_se2 {
@@ -264,7 +283,7 @@ fn run_1d_ransac(
     let cand: Vec<DetItem> = items
         .iter()
         .copied()
-        .filter(|d| libm::fabs(d.n_raw) <= cfg.max_cross_track_m)
+        .filter(|d| abs_f64(d.n_raw) <= cfg.max_cross_track_m)
         .collect();
 
     if cand.is_empty() {
@@ -274,7 +293,6 @@ fn run_1d_ransac(
     let mut best_shift = 0.0_f64;
     let mut best_score = score_1d_shift(slots, slot_s, &cand, 0.0, inlier_tol_m, cfg);
 
-    let iters = cfg.ransac_iterations.max(16) as usize;
     if cand.len() <= 24 && slot_s.len() <= 64 {
         for d in &cand {
             let lo = slot_s.partition_point(|&s| s < d.s_raw - cfg.max_shift_m);
@@ -289,8 +307,16 @@ fn run_1d_ransac(
             }
         }
     } else {
+        // Fast strided pre-filter (<= 32 pts), then exact full MLESAC on top distinct candidates.
+        let sub = build_strided_subsample(&cand, 32);
+        let iters = (cfg.ransac_iterations as usize).clamp(32, 96);
+        let mut top: [(f64, f64); 6] = [(0.0, -1.0); 6]; // (delta_s, sub_mlesac)
+        let zero_sub = score_1d_shift(slots, slot_s, &sub, 0.0, inlier_tol_m, cfg).mlesac;
+        top[0] = (0.0, zero_sub);
+        let mut top_len = 1usize;
+
         for _ in 0..iters {
-            let d = cand[rng.gen_range(cand.len())];
+            let d = sub[rng.gen_range(sub.len())];
             let lo = slot_s.partition_point(|&s| s < d.s_raw - cfg.max_shift_m);
             let hi = slot_s.partition_point(|&s| s <= d.s_raw + cfg.max_shift_m);
             if lo >= hi {
@@ -298,6 +324,12 @@ fn run_1d_ransac(
             }
             let j = lo + rng.gen_range(hi - lo);
             let delta_s = slot_s[j] - d.s_raw;
+            let sub_mlesac = score_1d_shift(slots, slot_s, &sub, delta_s, inlier_tol_m, cfg).mlesac;
+
+            insert_top_shift(&mut top, &mut top_len, delta_s, sub_mlesac, 0.5 * inlier_tol_m);
+        }
+
+        for &(delta_s, _) in &top[..top_len] {
             let sc = score_1d_shift(slots, slot_s, &cand, delta_s, inlier_tol_m, cfg);
             if sc.is_better_than(best_score) {
                 best_score = sc;
@@ -314,7 +346,7 @@ fn run_1d_ransac(
         if residuals.is_empty() {
             break;
         }
-        residuals.sort_by(|a, b| libm::fabs(*a).total_cmp(&libm::fabs(*b)));
+        residuals.sort_by(|a, b| abs_f64(*a).total_cmp(&abs_f64(*b)));
         let keep = if residuals.len() >= 10 {
             (residuals.len() * 9) / 10
         } else {
@@ -332,6 +364,39 @@ fn run_1d_ransac(
     (best_shift, best_score)
 }
 
+#[inline]
+fn insert_top_shift<const K: usize>(
+    top: &mut [(f64, f64); K],
+    top_len: &mut usize,
+    delta_s: f64,
+    score: f64,
+    merge_tol: f64,
+) {
+    // Replace existing nearby bucket if better.
+    for item in &mut top[..*top_len] {
+        if abs_f64(item.0 - delta_s) <= merge_tol {
+            if score > item.1 {
+                *item = (delta_s, score);
+            }
+            return;
+        }
+    }
+    if *top_len < K {
+        top[*top_len] = (delta_s, score);
+        *top_len += 1;
+    } else {
+        let mut min_idx = 0usize;
+        for k in 1..K {
+            if top[k].1 < top[min_idx].1 {
+                min_idx = k;
+            }
+        }
+        if score > top[min_idx].1 {
+            top[min_idx] = (delta_s, score);
+        }
+    }
+}
+
 /// Monotonic O(M + N) MLESAC scorer for a 1D along-track shift hypothesis.
 fn score_1d_shift(
     slots: &[PlantingSlot],
@@ -342,6 +407,14 @@ fn score_1d_shift(
     cfg: &AlignConfig,
 ) -> Score {
     let n = slot_s.len();
+    let inv_tol2 = 1.0 / (tol * tol);
+    let inv_max_n2 = 1.0 / (cfg.max_cross_track_m * cfg.max_cross_track_m);
+    let inv_cal_sigma = if cfg.caliper_sigma_m > 0.0 {
+        1.0 / cfg.caliper_sigma_m
+    } else {
+        0.0
+    };
+
     let mut j = 0usize;
     let mut inliers = 0usize;
     let mut mlesac = 0.0_f64;
@@ -356,9 +429,9 @@ fn score_1d_shift(
             j += 1;
         }
         let mut best_j = j;
-        let mut best_err = libm::fabs(s_pred - slot_s[j]);
+        let mut best_err = abs_f64(s_pred - slot_s[j]);
         if j + 1 < n {
-            let err_next = libm::fabs(s_pred - slot_s[j + 1]);
+            let err_next = abs_f64(s_pred - slot_s[j + 1]);
             if err_next < best_err {
                 best_err = err_next;
                 best_j = j + 1;
@@ -369,11 +442,11 @@ fn score_1d_shift(
             let rew = inlier_reward(
                 best_err,
                 d.n_raw,
-                tol,
-                cfg.max_cross_track_m,
+                inv_tol2,
+                inv_max_n2,
                 d.caliper_m,
                 &slots[best_j],
-                cfg.caliper_sigma_m,
+                inv_cal_sigma,
             );
             if last_slot == Some(best_j) {
                 if rew > last_reward {
@@ -422,12 +495,12 @@ fn collect_1d_inlier_residuals(
         let mut best_diff = slot_s[j] - s_pred;
         if j + 1 < n {
             let diff_next = slot_s[j + 1] - s_pred;
-            if libm::fabs(diff_next) < libm::fabs(best_diff) {
+            if abs_f64(diff_next) < abs_f64(best_diff) {
                 best_diff = diff_next;
                 best_j = j + 1;
             }
         }
-        let abs_diff = libm::fabs(best_diff);
+        let abs_diff = abs_f64(best_diff);
         if abs_diff <= tol && !slots[best_j].is_expected_empty() {
             if last_slot == Some(best_j) {
                 if abs_diff < last_abs {
@@ -445,100 +518,277 @@ fn collect_1d_inlier_residuals(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_se2_ransac(
     frame: &RowFrame,
     items: &[DetItem],
     cfg: &AlignConfig,
     spacing_m: f64,
     inlier_tol_m: f64,
+    shift_1d: f64,
+    score_1d: Score,
     rng: &mut SplitMix64,
 ) -> Option<(Se2Transform, Score)> {
     let slots = frame.slots();
     let slot_s = frame.slot_s();
     let row_len = frame.total_length_m();
     let max_skew = cfg.max_heading_skew_rad;
+    let cos_max_skew = libm::cos(max_skew);
+    let tan_max_skew = libm::tan(max_skew.min(1.4));
     let max_raw_n = cfg.max_cross_track_m + row_len * libm::sin(max_skew) + cfg.max_shift_m;
 
     let cand: Vec<DetItem> = items
         .iter()
         .copied()
-        .filter(|d| libm::fabs(d.n_raw) <= max_raw_n)
+        .filter(|d| abs_f64(d.n_raw) <= max_raw_n)
         .collect();
 
     if cand.len() < 4 {
         return None;
     }
 
-    let search_window_s = cfg.max_shift_m + row_len * (1.0 - libm::cos(max_skew)) + 0.5;
-    let dist_tol = 2.5 * inlier_tol_m;
     let min_baseline = (0.15 * row_len).clamp(spacing_m, 40.0).min(0.6 * row_len);
-    let num_pairs = (cfg.ransac_iterations as usize / 6).clamp(24, 64);
+    let sub = build_strided_subsample(&cand, 28);
 
-    let mut best_xf = Se2Transform::identity();
-    let mut best_score = score_se2(frame, &cand, best_xf, inlier_tol_m, cfg);
+    // Initialize best SE(2) candidate from the 1D translation model.
+    let mid_s = 0.5 * row_len;
+    let (_, _, mid_tx, mid_ty) = frame.sample_at_s(mid_s);
+    let mut best_xf = Se2Transform {
+        theta_rad: 0.0,
+        cos_t: 1.0,
+        sin_t: 0.0,
+        tx_m: shift_1d * mid_tx,
+        ty_m: shift_1d * mid_ty,
+    };
+    let mut best_score = score_1d;
 
-    for _ in 0..num_pairs {
-        let mut idx_a = rng.gen_range(cand.len());
-        let mut idx_b = rng.gen_range(cand.len());
-        for _ in 0..8 {
-            if idx_a != idx_b && libm::fabs(cand[idx_b].s_raw - cand[idx_a].s_raw) >= min_baseline {
-                break;
+    // Fast Path 1: O(M) robust cross-track line-slope heading pre-estimator.
+    // Detects linear cross-track ramp n(s) ≈ intercept + slope * s induced by heading skew,
+    // un-rotates the subsample, and sweeps candidate along-track shifts in microseconds.
+    let mut best_slope = 0.0_f64;
+    let mut best_intercept = 0.0_f64;
+    let mut best_line_inliers = 0usize;
+    let slope_tol = cfg.max_cross_track_m.min(0.45);
+
+    for _ in 0..24 {
+        let mut a = rng.gen_range(sub.len());
+        let mut b = rng.gen_range(sub.len());
+        if a == b {
+            continue;
+        }
+        if sub[a].s_raw > sub[b].s_raw {
+            core::mem::swap(&mut a, &mut b);
+        }
+        let ds = sub[b].s_raw - sub[a].s_raw;
+        if ds < min_baseline * 0.5 {
+            continue;
+        }
+        let slope = (sub[b].n_raw - sub[a].n_raw) / ds;
+        if abs_f64(slope) > tan_max_skew * 1.15 {
+            continue;
+        }
+        let intercept = sub[a].n_raw - slope * sub[a].s_raw;
+        let mut count = 0usize;
+        for d in &sub {
+            if abs_f64(d.n_raw - (intercept + slope * d.s_raw)) <= slope_tol {
+                count += 1;
             }
-            idx_a = rng.gen_range(cand.len());
-            idx_b = rng.gen_range(cand.len());
         }
-        if idx_a == idx_b {
-            continue;
+        if count > best_line_inliers {
+            best_line_inliers = count;
+            best_slope = slope;
+            best_intercept = intercept;
         }
-        if cand[idx_a].s_raw > cand[idx_b].s_raw {
-            core::mem::swap(&mut idx_a, &mut idx_b);
+    }
+
+    let search_window_s = cfg.max_shift_m + row_len * (1.0 - cos_max_skew) + 0.5;
+
+    if best_line_inliers >= 4 && abs_f64(best_slope) > 1e-4 {
+        // Refine (best_slope, best_intercept) via 1-pass OLS over all line inliers in `cand`
+        // so heading estimate is accurate to ~0.01 deg across the full row length.
+        let mut sum_w = 0.0_f64;
+        let mut sum_s = 0.0_f64;
+        let mut sum_n = 0.0_f64;
+        for d in &cand {
+            if abs_f64(d.n_raw - (best_intercept + best_slope * d.s_raw)) <= slope_tol {
+                sum_w += 1.0;
+                sum_s += d.s_raw;
+                sum_n += d.n_raw;
+            }
         }
-
-        let da = cand[idx_a];
-        let db = cand[idx_b];
-        let ds_ab = db.s_raw - da.s_raw;
-        let d_det = libm::hypot(db.x_m - da.x_m, db.y_m - da.y_m);
-        if d_det < 0.5 * spacing_m {
-            continue;
-        }
-
-        let u_lo = slot_s.partition_point(|&s| s < da.s_raw - search_window_s);
-        let u_hi = slot_s.partition_point(|&s| s <= da.s_raw + search_window_s);
-        if u_lo >= u_hi {
-            continue;
-        }
-
-        let v_window = row_len * (1.0 - libm::cos(max_skew)) + dist_tol + 0.2;
-
-        for u in u_lo..u_hi {
-            let su = slot_s[u];
-            let sv_approx = su + ds_ab;
-            let v_lo = slot_s
-                .partition_point(|&s| s < sv_approx - v_window)
-                .max(u + 1);
-            let v_hi = slot_s.partition_point(|&s| s <= sv_approx + v_window);
-
-            for v in v_lo..v_hi {
-                let pu = slots[u];
-                let pv = slots[v];
-                let d_slot = libm::hypot(pv.x_m - pu.x_m, pv.y_m - pu.y_m);
-                if libm::fabs(d_slot - d_det) > dist_tol {
-                    continue;
+        if sum_w >= 4.0 {
+            let mean_s = sum_s / sum_w;
+            let mean_n = sum_n / sum_w;
+            let mut var_s = 0.0_f64;
+            let mut cov_sn = 0.0_f64;
+            for d in &cand {
+                if abs_f64(d.n_raw - (best_intercept + best_slope * d.s_raw)) <= slope_tol {
+                    let ds = d.s_raw - mean_s;
+                    let dn = d.n_raw - mean_n;
+                    var_s += ds * ds;
+                    cov_sn += ds * dn;
                 }
+            }
+            if var_s > 1e-6 {
+                best_slope = cov_sn / var_s;
+                best_intercept = mean_n - best_slope * mean_s;
+            }
+        }
 
-                let Some(xf) = kabsch_2d_pair(
-                    da.x_m, da.y_m, db.x_m, db.y_m, pu.x_m, pu.y_m, pv.x_m, pv.y_m,
-                ) else {
-                    continue;
+        let theta_est = libm::atan(-best_slope).clamp(-max_skew, max_skew);
+        let cos_e = libm::cos(theta_est);
+        let sin_e = libm::sin(theta_est);
+        let (mx, my, mtx, mty) = frame.sample_at_s(mid_s);
+        let mnx = -mty;
+        let mny = mtx;
+        let n_at_mid = best_intercept + best_slope * mid_s;
+
+        // Base SE(2) rotating around row midpoint and cancelling cross-track offset at midpoint.
+        let base_tx = mx - (cos_e * mx - sin_e * my) - n_at_mid * mnx;
+        let base_ty = my - (sin_e * mx + cos_e * my) - n_at_mid * mny;
+
+        // Project 3 anchor detections from `sub` after un-rotation and collect all distinct shift buckets.
+        let mut top_shifts: [(f64, f64); 12] = [(0.0, -1.0); 12];
+        let mut top_len = 0usize;
+
+        for &anchor_idx in &[sub.len() / 4, sub.len() / 2, (sub.len() * 3) / 4] {
+            let da = sub[anchor_idx];
+            let ax = cos_e * da.x_m - sin_e * da.y_m + base_tx;
+            let ay = sin_e * da.x_m + cos_e * da.y_m + base_ty;
+            let s_a = frame.project_unchecked(ax, ay).along_track_m;
+            let u_lo = slot_s.partition_point(|&s| s < s_a - search_window_s);
+            let u_hi = slot_s.partition_point(|&s| s <= s_a + search_window_s);
+            for &su in &slot_s[u_lo..u_hi] {
+                let ds = su - s_a;
+                let xf = Se2Transform {
+                    theta_rad: theta_est,
+                    cos_t: cos_e,
+                    sin_t: sin_e,
+                    tx_m: base_tx + ds * mtx,
+                    ty_m: base_ty + ds * mty,
                 };
-                if libm::fabs(xf.theta_rad) > max_skew {
-                    continue;
-                }
+                let sc_sub = score_se2(frame, &sub, xf, inlier_tol_m, cfg).mlesac;
+                insert_top_shift(&mut top_shifts, &mut top_len, ds, sc_sub, 0.5 * inlier_tol_m);
+            }
+        }
 
-                let sc = score_se2(frame, &cand, xf, inlier_tol_m, cfg);
-                if sc.is_better_than(best_score) {
-                    best_score = sc;
-                    best_xf = xf;
+        for &(ds, _) in &top_shifts[..top_len] {
+            let xf = Se2Transform {
+                theta_rad: theta_est,
+                cos_t: cos_e,
+                sin_t: sin_e,
+                tx_m: base_tx + ds * mtx,
+                ty_m: base_ty + ds * mty,
+            };
+            let sc = score_se2(frame, &cand, xf, inlier_tol_m, cfg);
+            if sc.is_better_than(best_score) {
+                best_score = sc;
+                best_xf = xf;
+            }
+        }
+    }
+
+    // Fast Path 2: Strided 2-point Kabsch SE(2) RANSAC (skip if Fast Path 1 / 1D already has >= 75% inliers).
+    // Handles curved rows or high-outlier regimes where linear slope pre-estimation is insufficient.
+    let need_2pt_ransac = best_score.inliers * 4 < cand.len() * 3;
+    if need_2pt_ransac {
+        let dist_tol = 2.5 * inlier_tol_m;
+        let num_pairs = (cfg.ransac_iterations as usize / 16).clamp(12, 20);
+        let mut best_sub_inliers = score_se2_fast_count(frame, &sub, best_xf, inlier_tol_m, cfg.max_cross_track_m);
+
+        for _ in 0..num_pairs {
+            let mut idx_a = rng.gen_range(cand.len());
+            let mut idx_b = rng.gen_range(cand.len());
+            for _ in 0..6 {
+                if idx_a != idx_b && abs_f64(cand[idx_b].s_raw - cand[idx_a].s_raw) >= min_baseline {
+                    break;
+                }
+                idx_a = rng.gen_range(cand.len());
+                idx_b = rng.gen_range(cand.len());
+            }
+            if idx_a == idx_b {
+                continue;
+            }
+            if cand[idx_a].s_raw > cand[idx_b].s_raw {
+                core::mem::swap(&mut idx_a, &mut idx_b);
+            }
+
+            let da = cand[idx_a];
+            let db = cand[idx_b];
+            let ds_ab = db.s_raw - da.s_raw;
+            let dqx = db.x_m - da.x_m;
+            let dqy = db.y_m - da.y_m;
+            let d_det2 = dqx * dqx + dqy * dqy;
+            let d_det = libm::sqrt(d_det2);
+            if d_det < 0.5 * spacing_m {
+                continue;
+            }
+
+            let u_lo = slot_s.partition_point(|&s| s < da.s_raw - search_window_s);
+            let u_hi = slot_s.partition_point(|&s| s <= da.s_raw + search_window_s);
+            if u_lo >= u_hi {
+                continue;
+            }
+
+            let v_window = row_len * (1.0 - cos_max_skew) + dist_tol + 0.2;
+            let d_min = (d_det - dist_tol).max(0.0);
+            let d_max = d_det + dist_tol;
+            let d_min2 = d_min * d_min;
+            let d_max2 = d_max * d_max;
+
+            for u in u_lo..u_hi {
+                let su = slot_s[u];
+                let sv_approx = su + ds_ab;
+                let v_lo = slot_s
+                    .partition_point(|&s| s < sv_approx - v_window)
+                    .max(u + 1);
+                let v_hi = slot_s.partition_point(|&s| s <= sv_approx + v_window);
+
+                for v in v_lo..v_hi {
+                    let pu = slots[u];
+                    let pv = slots[v];
+                    let dpx = pv.x_m - pu.x_m;
+                    let dpy = pv.y_m - pu.y_m;
+                    let d_slot2 = dpx * dpx + dpy * dpy;
+                    if d_slot2 < d_min2 || d_slot2 > d_max2 {
+                        continue;
+                    }
+
+                    // Trig-free 2-point Kabsch (no atan2/cos/sin in inner loop).
+                    let Some(xf) = kabsch_2d_pair_fast(
+                        da.x_m,
+                        da.y_m,
+                        db.x_m,
+                        db.y_m,
+                        pu.x_m,
+                        pu.y_m,
+                        pv.x_m,
+                        pv.y_m,
+                        cos_max_skew,
+                    ) else {
+                        continue;
+                    };
+
+                    let sub_cnt = score_se2_fast_count(
+                        frame,
+                        &sub,
+                        xf,
+                        inlier_tol_m,
+                        cfg.max_cross_track_m,
+                    );
+                    if sub_cnt + 2 >= best_sub_inliers {
+                        let sc = score_se2(frame, &cand, xf, inlier_tol_m, cfg);
+                        if sc.is_better_than(best_score) {
+                            best_score = sc;
+                            best_xf = Se2Transform {
+                                theta_rad: libm::atan2(xf.sin_t, xf.cos_t),
+                                ..xf
+                            };
+                            if sub_cnt > best_sub_inliers {
+                                best_sub_inliers = sub_cnt;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -581,9 +831,11 @@ fn run_se2_ransac(
     Some((best_xf, best_score))
 }
 
-/// Closed-form 2D Kabsch SE(2) from 2 point correspondences `(qa, qb) -> (pa, pb)`.
+/// Trig-free closed-form 2D Kabsch SE(2) from 2 correspondences `(qa, qb) -> (pa, pb)`.
+/// Rejects hypotheses with `cos(theta) < cos_max_skew` without calling `atan2`, `cos`, or `sin`.
 #[allow(clippy::too_many_arguments)]
-fn kabsch_2d_pair(
+#[inline]
+fn kabsch_2d_pair_fast(
     qax: f64,
     qay: f64,
     qbx: f64,
@@ -592,12 +844,8 @@ fn kabsch_2d_pair(
     pay: f64,
     pbx: f64,
     pby: f64,
+    cos_max_skew: f64,
 ) -> Option<Se2Transform> {
-    let qmx = 0.5 * (qax + qbx);
-    let qmy = 0.5 * (qay + qby);
-    let pmx = 0.5 * (pax + pbx);
-    let pmy = 0.5 * (pay + pby);
-
     let dqx = qbx - qax;
     let dqy = qby - qay;
     let dpx = pbx - pax;
@@ -605,17 +853,27 @@ fn kabsch_2d_pair(
 
     let c = dqx * dpx + dqy * dpy;
     let s = dqx * dpy - dqy * dpx;
-    if c * c + s * s < 1e-18 {
+    let r2 = c * c + s * s;
+    if r2 < 1e-18 || c <= 0.0 {
         return None;
     }
-    let theta = libm::atan2(s, c);
-    let cos_t = libm::cos(theta);
-    let sin_t = libm::sin(theta);
+    let inv_r = 1.0 / libm::sqrt(r2);
+    let cos_t = c * inv_r;
+    if cos_t < cos_max_skew {
+        return None;
+    }
+    let sin_t = s * inv_r;
+
+    let qmx = 0.5 * (qax + qbx);
+    let qmy = 0.5 * (qay + qby);
+    let pmx = 0.5 * (pax + pbx);
+    let pmy = 0.5 * (pay + pby);
+
     let tx = pmx - (cos_t * qmx - sin_t * qmy);
     let ty = pmy - (sin_t * qmx + cos_t * qmy);
 
     Some(Se2Transform {
-        theta_rad: theta,
+        theta_rad: 0.0, // Filled with atan2 only if accepted.
         cos_t,
         sin_t,
         tx_m: tx,
@@ -680,6 +938,68 @@ fn kabsch_2d_pairs(
     })
 }
 
+/// Ultra-fast inlier counter on a strided subsample for 2-point SE(2) pre-filtering.
+fn score_se2_fast_count(
+    frame: &RowFrame,
+    sub: &[DetItem],
+    xf: Se2Transform,
+    inlier_tol_m: f64,
+    max_cross_track_m: f64,
+) -> usize {
+    let slots = frame.slots();
+    let stx = frame.slot_tx();
+    let sty = frame.slot_ty();
+    let n = slots.len();
+
+    let mut j = 0usize;
+    let mut inliers = 0usize;
+    let mut last_slot: Option<usize> = None;
+
+    for d in sub {
+        let (qx, qy) = xf.apply(d.x_m, d.y_m);
+        let mut cur_d2 = {
+            let dx = qx - slots[j].x_m;
+            let dy = qy - slots[j].y_m;
+            dx * dx + dy * dy
+        };
+        while j + 1 < n {
+            let dx = qx - slots[j + 1].x_m;
+            let dy = qy - slots[j + 1].y_m;
+            let next_d2 = dx * dx + dy * dy;
+            if next_d2 <= cur_d2 {
+                j += 1;
+                cur_d2 = next_d2;
+            } else {
+                break;
+            }
+        }
+        while j > 0 {
+            let dx = qx - slots[j - 1].x_m;
+            let dy = qy - slots[j - 1].y_m;
+            let prev_d2 = dx * dx + dy * dy;
+            if prev_d2 < cur_d2 {
+                j -= 1;
+                cur_d2 = prev_d2;
+            } else {
+                break;
+            }
+        }
+        let dx = qx - slots[j].x_m;
+        let dy = qy - slots[j].y_m;
+        let ds = dx * stx[j] + dy * sty[j];
+        let dn = -sty[j] * dx + stx[j] * dy;
+        if abs_f64(ds) <= inlier_tol_m
+            && abs_f64(dn) <= max_cross_track_m
+            && !slots[j].is_expected_empty()
+            && last_slot != Some(j)
+        {
+            inliers += 1;
+            last_slot = Some(j);
+        }
+    }
+    inliers
+}
+
 /// Fast O(M + N) monotonic two-pointer MLESAC scorer for a 2D SE(2) hypothesis.
 fn score_se2(
     frame: &RowFrame,
@@ -692,6 +1012,13 @@ fn score_se2(
     let stx = frame.slot_tx();
     let sty = frame.slot_ty();
     let n = slots.len();
+    let inv_tol2 = 1.0 / (inlier_tol_m * inlier_tol_m);
+    let inv_max_n2 = 1.0 / (cfg.max_cross_track_m * cfg.max_cross_track_m);
+    let inv_cal_sigma = if cfg.caliper_sigma_m > 0.0 {
+        1.0 / cfg.caliper_sigma_m
+    } else {
+        0.0
+    };
 
     let mut j = 0usize;
     let mut inliers = 0usize;
@@ -737,19 +1064,19 @@ fn score_se2(
         let ds = dx * stx[j] + dy * sty[j];
         let dn = -sty[j] * dx + stx[j] * dy;
 
-        if libm::fabs(ds) <= inlier_tol_m
-            && libm::fabs(dn) <= cfg.max_cross_track_m
+        if abs_f64(ds) <= inlier_tol_m
+            && abs_f64(dn) <= cfg.max_cross_track_m
             && !slots[j].is_expected_empty()
         {
             let err2 = ds * ds + dn * dn;
             let rew = inlier_reward(
                 ds,
                 dn,
-                inlier_tol_m,
-                cfg.max_cross_track_m,
+                inv_tol2,
+                inv_max_n2,
                 d.caliper_m,
                 &slots[j],
-                cfg.caliper_sigma_m,
+                inv_cal_sigma,
             );
             if last_slot == Some(j) {
                 if rew > last_reward {
@@ -829,8 +1156,8 @@ fn collect_se2_inlier_pairs(
         let ds = dx * stx[j] + dy * sty[j];
         let dn = -sty[j] * dx + stx[j] * dy;
 
-        if libm::fabs(ds) <= inlier_tol_m
-            && libm::fabs(dn) <= max_cross_track_m
+        if abs_f64(ds) <= inlier_tol_m
+            && abs_f64(dn) <= max_cross_track_m
             && !slots[j].is_expected_empty()
         {
             let err2 = ds * ds + dn * dn;

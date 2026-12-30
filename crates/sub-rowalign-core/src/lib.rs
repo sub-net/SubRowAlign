@@ -133,7 +133,7 @@ pub fn align_row(
             (rc.along_track_m + stage1.row_shift_m, rc.cross_track_m)
         };
 
-        if libm::fabs(n_m) <= cfg.max_cross_track_m {
+        if frame::abs_f64(n_m) <= cfg.max_cross_track_m {
             aligned_dets.push(graph::AlignedDetection {
                 det: *det,
                 s_m,

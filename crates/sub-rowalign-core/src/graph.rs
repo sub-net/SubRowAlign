@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use crate::frame::RowFrame;
+use crate::frame::{abs_f64, RowFrame};
 use crate::types::{AlignConfig, PlantingSlot, TrunkDetection};
 
 /// Stage-1-aligned detection prepared for Stage 2 and Stage 3.
@@ -56,7 +56,6 @@ impl NeighborhoodGraph {
             let si = dets[i].s_m;
             let ni = dets[i].n_m;
 
-            // Scan left while within max_edge in along-track coordinate.
             let mut l = i;
             while l > 0 {
                 l -= 1;
@@ -71,7 +70,6 @@ impl NeighborhoodGraph {
                 }
             }
 
-            // Scan right while within max_edge in along-track coordinate.
             let mut r = i + 1;
             while r < m {
                 let ds = dets[r].s_m - si;
@@ -86,7 +84,6 @@ impl NeighborhoodGraph {
                 r += 1;
             }
 
-            // Keep up to k nearest neighbors.
             if scratch.len() > k {
                 scratch.sort_by(|a, b| a.0.total_cmp(&b.0));
                 scratch.truncate(k);
@@ -117,36 +114,41 @@ impl NeighborhoodGraph {
         }
 
         let slot_s = frame.slot_s();
+        let n = slot_s.len();
         let sj = slot_s[slot_idx];
         let tol = cfg.graph_edge_tol_m;
+        let tol2 = tol * tol;
+        let inv_tol = 1.0 / tol;
         let mut matched_weight = 0.0_f64;
 
         for edge in det_edges {
+            let dn2 = edge.dn * edge.dn;
+            if dn2 > tol2 {
+                continue;
+            }
             let target_s = sj + edge.ds;
             let pos = slot_s.partition_point(|&s| s < target_s);
 
             let mut best_err_s = f64::INFINITY;
-            if pos < slot_s.len() && pos != slot_idx {
-                best_err_s = libm::fabs(slot_s[pos] - target_s);
+            if pos < n && pos != slot_idx {
+                best_err_s = abs_f64(slot_s[pos] - target_s);
             }
             if pos > 0 && (pos - 1) != slot_idx {
-                let err_prev = libm::fabs(slot_s[pos - 1] - target_s);
+                let err_prev = abs_f64(slot_s[pos - 1] - target_s);
                 if err_prev < best_err_s {
                     best_err_s = err_prev;
                 }
             }
-            // Handle edge case where nearest index was slot_idx itself.
-            if pos == slot_idx && pos + 1 < slot_s.len() {
-                let err_next = libm::fabs(slot_s[pos + 1] - target_s);
+            if pos == slot_idx && pos + 1 < n {
+                let err_next = abs_f64(slot_s[pos + 1] - target_s);
                 if err_next < best_err_s {
                     best_err_s = err_next;
                 }
             }
 
-            let err = libm::hypot(best_err_s, edge.dn);
-            if err <= tol {
-                // Smooth score in [0.7, 1.0] for edges passing the cascade tolerance.
-                matched_weight += 1.0 - 0.3 * (err / tol);
+            let err2 = best_err_s * best_err_s + dn2;
+            if err2 <= tol2 {
+                matched_weight += 1.0 - 0.3 * (libm::sqrt(err2) * inv_tol);
             }
         }
 
@@ -163,7 +165,7 @@ pub fn caliper_penalty(det: &TrunkDetection, slot: &PlantingSlot, cfg: &AlignCon
     if !det.has_valid_caliper() || !slot.has_valid_caliper() || cfg.caliper_sigma_m <= 0.0 {
         return 0.0;
     }
-    let diff = libm::fabs(det.caliper_m as f64 - slot.prior_caliper_m as f64);
+    let diff = abs_f64(det.caliper_m as f64 - slot.prior_caliper_m as f64);
     let z = diff / cfg.caliper_sigma_m;
     if z < 2.0 {
         z
