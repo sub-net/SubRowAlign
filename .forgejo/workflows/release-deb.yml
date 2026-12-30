@@ -1,0 +1,432 @@
+name: Release Debian Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package (e.g. v0.1.0; defaults to workspace version)'
+        required: false
+        default: ''
+
+concurrency:
+  group: subrowalign-release-deb
+  cancel-in-progress: false
+
+jobs:
+  release-deb:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag, checkout exact tag commit, and verify version alignment
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            tag="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            ws_ver_head="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+            tag="v${ws_ver_head}"
+          fi
+
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: invalid release tag '${tag}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git fetch --tags --force origin
+            tag_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
+            git checkout --detach "${tag_commit}"
+            head_commit="$(git rev-parse HEAD)"
+            if [[ "${head_commit}" != "${tag_commit}" ]]; then
+              echo "error: checked-out HEAD (${head_commit}) does not match tag ${tag} (${tag_commit})" >&2
+              exit 1
+            fi
+          fi
+
+          ver="${tag#v}"
+          ws_ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          if [[ "${ver}" != "${ws_ver}" ]]; then
+            echo "error: tag version '${ver}' does not match Cargo.toml workspace version '${ws_ver}'" >&2
+            exit 1
+          fi
+
+          hdr="crates/sub-rowalign-ffi/include/sub_rowalign.h"
+          hdr_ver="$(awk -F'"' '/^#define SUB_ROWALIGN_VERSION_STRING[[:space:]]+"/ { print $2; exit }' "${hdr}")"
+          hdr_maj="$(awk '/^#define SUB_ROWALIGN_VERSION_MAJOR[[:space:]]+/ { print $3; exit }' "${hdr}")"
+          hdr_min="$(awk '/^#define SUB_ROWALIGN_VERSION_MINOR[[:space:]]+/ { print $3; exit }' "${hdr}")"
+          hdr_pat="$(awk '/^#define SUB_ROWALIGN_VERSION_PATCH[[:space:]]+/ { print $3; exit }' "${hdr}")"
+          hdr_tuple="${hdr_maj}.${hdr_min}.${hdr_pat}"
+          if [[ "${ver}" != "${hdr_ver}" || "${ver}" != "${hdr_tuple}" ]]; then
+            echo "error: tag version '${ver}' does not match ${hdr} (STRING='${hdr_ver}', tuple='${hdr_tuple}')" >&2
+            exit 1
+          fi
+
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+          {
+            echo "tag=${tag}"
+            echo "version=${ver}"
+            echo "deb_version=${ver}-1"
+            echo "arch=${arch}"
+            echo "multiarch=${multiarch}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: tag=${tag} commit=$(git rev-parse HEAD) version=${ver} deb_version=${ver}-1 arch=${arch} multiarch=${multiarch}"
+
+      - name: Run workspace tests and build release artifacts
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="${RUNNER_TEMP}/subrowalign-release-target"
+          rm -rf "${target_dir}"
+          mkdir -p "${target_dir}"
+          export CARGO_TARGET_DIR="${target_dir}"
+          cargo test --locked -p sub-rowalign-core --no-default-features --no-fail-fast
+          cargo test --locked -p sub-rowalign-core --features simd,std --no-fail-fast
+          cargo test --locked --workspace --no-fail-fast
+          cargo build --locked --release -p sub-rowalign-cli --bin sub-rowalign
+          cargo build --locked --release -p sub-rowalign-ffi
+          echo "RELEASE_BIN_DIR=${target_dir}/release" >> "${GITHUB_ENV}"
+
+      - name: Run release CLI gates and C99 FFI smoke
+        env:
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          "${RELEASE_BIN_DIR}/sub-rowalign" verify
+          "${RELEASE_BIN_DIR}/sub-rowalign" bench --check-gates
+
+          smoke_dir="${RUNNER_TEMP}/subrowalign-c-smoke"
+          rm -rf "${smoke_dir}"
+          mkdir -p "${smoke_dir}/lib"
+          ver="${UPSTREAM_VERSION}"
+          major="${ver%%.*}"
+
+          cp "${RELEASE_BIN_DIR}/libsub_rowalign.so" "${smoke_dir}/lib/libsub_rowalign.so.${ver}"
+          ln -s "libsub_rowalign.so.${ver}" "${smoke_dir}/lib/libsub_rowalign.so.${major}"
+          ln -s "libsub_rowalign.so.${major}" "${smoke_dir}/lib/libsub_rowalign.so"
+
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-rowalign-ffi/include \
+            -L"${smoke_dir}/lib" \
+            -Wl,-rpath,"${smoke_dir}/lib" \
+            -lsub_rowalign -lm \
+            -o "${smoke_dir}/smoke_c_ffi"
+
+          "${smoke_dir}/smoke_c_ffi"
+
+      - name: Build and verify Debian packages
+        env:
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+          DEB_VERSION: ${{ steps.meta.outputs.deb_version }}
+          DEB_ARCH: ${{ steps.meta.outputs.arch }}
+          DEB_MULTIARCH: ${{ steps.meta.outputs.multiarch }}
+        run: |
+          set -euo pipefail
+          dist_dir="${RUNNER_TEMP}/subrowalign-dist"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+          packaging/build-debs.sh \
+            --out-dir "${dist_dir}" \
+            --bin-dir "${RELEASE_BIN_DIR}" \
+            --version "${UPSTREAM_VERSION}" \
+            --arch "${DEB_ARCH}" \
+            --multiarch "${DEB_MULTIARCH}"
+
+          ver="${DEB_VERSION}"
+          arch="${DEB_ARCH}"
+          major="${UPSTREAM_VERSION%%.*}"
+          expected=(
+            "sub-rowalign_${ver}_${arch}.deb"
+            "libsubrowalign${major}_${ver}_${arch}.deb"
+            "libsubrowalign-dev_${ver}_${arch}.deb"
+          )
+          actual_count="$(find "${dist_dir}" -maxdepth 1 -type f -name '*.deb' | wc -l)"
+          if [[ "${actual_count}" -ne "${#expected[@]}" ]]; then
+            echo "error: expected ${#expected[@]} .deb files, found ${actual_count}" >&2
+            exit 1
+          fi
+          for f in "${expected[@]}"; do
+            if [[ ! -f "${dist_dir}/${f}" ]]; then
+              echo "error: missing expected package ${f}" >&2
+              exit 1
+            fi
+            dpkg-deb -I "${dist_dir}/${f}"
+            dpkg-deb -c "${dist_dir}/${f}"
+            dpkg-deb --fsys-tarfile "${dist_dir}/${f}" >/dev/null
+          done
+          (cd "${dist_dir}" && sha256sum -c SHA256SUMS)
+          cat "${dist_dir}/SHA256SUMS"
+          echo "DIST_DIR=${dist_dir}" >> "${GITHUB_ENV}"
+
+      - name: Publish Forgejo Release and attach assets
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          API_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          UPSTREAM_VERSION: ${{ steps.meta.outputs.version }}
+          DEB_VERSION: ${{ steps.meta.outputs.deb_version }}
+          DEB_ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${API_TOKEN}" ]]; then
+            echo "error: release token is empty" >&2
+            exit 1
+          fi
+
+          python3 - "${DIST_DIR}" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          dist_dir = sys.argv[1]
+          api_url = (os.environ.get("API_URL") or "").rstrip("/")
+          if not api_url:
+              api_url = f"{os.environ['SERVER_URL'].rstrip('/')}/api/v1"
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          token = os.environ["API_TOKEN"]
+          upstream_ver = os.environ["UPSTREAM_VERSION"]
+          ver = os.environ["DEB_VERSION"]
+          arch = os.environ["DEB_ARCH"]
+          major = upstream_ver.split(".", 1)[0]
+
+          files = [
+              f"sub-rowalign_{ver}_{arch}.deb",
+              f"libsubrowalign{major}_{ver}_{arch}.deb",
+              f"libsubrowalign-dev_{ver}_{arch}.deb",
+              "SHA256SUMS",
+          ]
+
+          def build_release_body():
+              notes = ""
+              if os.path.isfile("CHANGELOG.md"):
+                  with open("CHANGELOG.md", "r", encoding="utf-8") as fh:
+                      content = fh.read()
+                  pattern = re.compile(
+                      rf"^## \[{re.escape(upstream_ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                      re.MULTILINE | re.DOTALL,
+                  )
+                  m = pattern.search(content)
+                  if m:
+                      notes = m.group(1).strip()
+              pkg_lines = "\n".join(f"- `{name}`" for name in files)
+              footer = (
+                  f"### Release Artifacts ({arch})\n\n"
+                  f"{pkg_lines}\n\n"
+                  f"Verify downloads with `sha256sum -c SHA256SUMS`."
+              )
+              if notes:
+                  return f"{notes}\n\n{footer}"
+              return f"SubRowAlign {tag} Debian packages ({arch}) and SHA256SUMS.\n\n{footer}"
+
+          headers = {
+              "Authorization": f"token {token}",
+              "Accept": "application/json",
+              "User-Agent": "SubRowAlign-Release-CI",
+          }
+
+          def api_req(method, url, body=None, content_type=None):
+              req_headers = dict(headers)
+              data = None
+              if body is not None:
+                  if isinstance(body, (dict, list)):
+                      data = json.dumps(body).encode("utf-8")
+                      req_headers["Content-Type"] = "application/json"
+                  else:
+                      data = body
+                      req_headers["Content-Type"] = content_type or "application/octet-stream"
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as resp:
+                      raw = resp.read()
+                      return resp.status, json.loads(raw.decode("utf-8")) if raw else None
+              except urllib.error.HTTPError as exc:
+                  return exc.code, None
+
+          def download_sha256(asset):
+              url = asset.get("browser_download_url") or asset.get("url")
+              if not url:
+                  raise SystemExit(f"release asset {asset.get('name')} has no download URL")
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"token {token}",
+                      "Accept": "application/octet-stream",
+                      "User-Agent": "SubRowAlign-Release-CI",
+                  },
+                  method="GET",
+              )
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  h = hashlib.sha256()
+                  total = 0
+                  while True:
+                      chunk = resp.read(65536)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+                      total += len(chunk)
+                  return total, h.hexdigest()
+
+          tag_q = urllib.parse.quote(tag, safe="")
+          status, rel = api_req("GET", f"{api_url}/repos/{repo}/releases/tags/{tag_q}")
+          created_draft = False
+          if status == 404:
+              status, rel = api_req(
+                  "POST",
+                  f"{api_url}/repos/{repo}/releases",
+                  {
+                      "tag_name": tag,
+                      "name": f"SubRowAlign {tag}",
+                      "body": build_release_body(),
+                      "draft": True,
+                      "prerelease": "-" in tag,
+                  },
+              )
+              if status not in (200, 201) or not rel:
+                  raise SystemExit(f"failed to create release for {tag}: HTTP {status}")
+              created_draft = True
+          elif status != 200 or not rel:
+              raise SystemExit(f"failed to look up release {tag}: HTTP {status}")
+
+          rel_id = rel["id"]
+          upload_url_tpl = rel.get("upload_url") or ""
+          use_github_upload = "{?name" in upload_url_tpl
+
+          expected_hashes = {}
+          is_draft = bool(created_draft or rel.get("draft"))
+
+          for name in files:
+              status, current = api_req("GET", f"{api_url}/repos/{repo}/releases/{rel_id}")
+              if status != 200 or not current:
+                  raise SystemExit(f"failed to read back release {tag}: HTTP {status}")
+              with open(os.path.join(dist_dir, name), "rb") as fh:
+                  payload = fh.read()
+              expected_sha = hashlib.sha256(payload).hexdigest()
+              expected_hashes[name] = (len(payload), expected_sha)
+              existing = next(
+                  (a for a in current.get("assets", []) if a["name"] == name),
+                  None,
+              )
+              if existing is not None:
+                  if not is_draft:
+                      dl_size, dl_sha = download_sha256(existing)
+                      if dl_size == len(payload) and dl_sha == expected_sha:
+                          print(f"Release asset already present with matching SHA-256: {name} ({dl_sha})")
+                          continue
+                      raise SystemExit(
+                          f"refusing to overwrite immutable asset {name} "
+                          f"(existing size={dl_size} sha256={dl_sha} != local size={len(payload)} sha256={expected_sha})"
+                      )
+                  if existing.get("size") == len(payload):
+                      print(f"Draft release asset already present with matching size: {name} ({len(payload)} B)")
+                      continue
+                  raise SystemExit(
+                      f"refusing to overwrite draft asset {name} "
+                      f"(existing size={existing.get('size')} != local size={len(payload)})"
+                  )
+
+              name_q = urllib.parse.quote(name, safe="")
+              if use_github_upload:
+                  upload_base = re.sub(r"\{\?.*\}$", "", upload_url_tpl)
+                  up_status, uploaded = api_req(
+                      "POST",
+                      f"{upload_base}?name={name_q}",
+                      body=payload,
+                      content_type="application/octet-stream",
+                  )
+              else:
+                  boundary = uuid.uuid4().hex
+                  multipart = (
+                      f"--{boundary}\r\n"
+                      f"Content-Disposition: form-data; name=\"attachment\"; filename=\"{name}\"\r\n"
+                      f"Content-Type: application/octet-stream\r\n\r\n"
+                  ).encode("utf-8") + payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                  up_status, uploaded = api_req(
+                      "POST",
+                      f"{api_url}/repos/{repo}/releases/{rel_id}/assets?name={name_q}",
+                      body=multipart,
+                      content_type=f"multipart/form-data; boundary={boundary}",
+                  )
+
+              if up_status not in (200, 201) or not uploaded:
+                  raise SystemExit(f"failed to upload release asset {name}: HTTP {up_status}")
+              status, verify = api_req("GET", f"{api_url}/repos/{repo}/releases/{rel_id}")
+              if status != 200 or not verify:
+                  raise SystemExit(f"failed to verify release asset {name}: HTTP {status}")
+              matched = next(
+                  (
+                      a
+                      for a in verify.get("assets", [])
+                      if a.get("id") == uploaded.get("id")
+                      and a.get("name") == name
+                      and a.get("size") == len(payload)
+                  ),
+                  None,
+              )
+              if matched is None:
+                  raise SystemExit(f"release asset metadata readback mismatch for {name}")
+              print(f"Uploaded release asset: {name} ({len(payload)} B)")
+
+          # Publish draft before downloading browser_download_url for SHA-256 readback
+          # (Forgejo returns HTTP 404 on browser_download_url while a release is still draft).
+          if is_draft:
+              pub_status, published = api_req(
+                  "PATCH",
+                  f"{api_url}/repos/{repo}/releases/{rel_id}",
+                  {"draft": False},
+              )
+              if pub_status != 200 or not published or published.get("draft"):
+                  raise SystemExit(f"failed to publish draft release {tag}: HTTP {pub_status}")
+              print(f"Published release {tag} (id {rel_id})")
+
+          status, final_rel = api_req("GET", f"{api_url}/repos/{repo}/releases/{rel_id}")
+          if status != 200 or not final_rel:
+              raise SystemExit(f"failed to read back published release {tag}: HTTP {status}")
+          final_assets = {a["name"]: a for a in final_rel.get("assets", [])}
+          for name in files:
+              asset = final_assets.get(name)
+              if not asset:
+                  raise SystemExit(f"published release {tag} missing asset {name}")
+              exp_size, exp_sha = expected_hashes[name]
+              dl_size, dl_sha = download_sha256(asset)
+              if dl_size != exp_size or dl_sha != exp_sha:
+                  raise SystemExit(
+                      f"release asset SHA-256 readback mismatch for {name}: "
+                      f"got {dl_sha} ({dl_size} B), expected {exp_sha} ({exp_size} B)"
+                  )
+              print(f"Verified published release asset: {name} ({dl_size} B, sha256={dl_sha})")
+          PY
+
+      - name: Clean up temporary directories
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf \
+            "${RUNNER_TEMP}/subrowalign-release-target" \
+            "${RUNNER_TEMP}/subrowalign-c-smoke" \
+            "${RUNNER_TEMP}/subrowalign-dist"
