@@ -103,6 +103,26 @@ struct DetItem {
     caliper_m: f32,
 }
 
+/// Reusable scratch buffers for zero-allocation-churn SIMD affine projection & MLESAC scoring.
+#[cfg(feature = "simd")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScoringScratch {
+    proj_x: Vec<f64>,
+    proj_y: Vec<f64>,
+    proj_u: Vec<f64>,
+    proj_n: Vec<f64>,
+    ds: Vec<f32>,
+    dn: Vec<f32>,
+    dcal: Vec<f32>,
+    scal: Vec<f32>,
+    slot: Vec<u32>,
+    rew: Vec<f32>,
+}
+
+#[cfg(not(feature = "simd"))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScoringScratch {}
+
 /// Reusable scratch buffers for zero-allocation-churn Stage 1 estimation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RansacScratch {
@@ -112,6 +132,7 @@ pub(crate) struct RansacScratch {
     rot_cand: Vec<DetItem>,
     residuals: Vec<f64>,
     pairs: Vec<(usize, usize, f64)>,
+    score_sc: ScoringScratch,
 }
 
 impl RansacScratch {
@@ -119,10 +140,11 @@ impl RansacScratch {
         Self {
             items: Vec::with_capacity(dets_cap),
             cand_1d: Vec::with_capacity(dets_cap),
-            cand_se2: Vec::with_capacity(dets_cap),
-            rot_cand: Vec::with_capacity(dets_cap),
-            residuals: Vec::with_capacity(dets_cap),
-            pairs: Vec::with_capacity(dets_cap),
+            cand_se2: Vec::new(),
+            rot_cand: Vec::new(),
+            residuals: Vec::new(),
+            pairs: Vec::new(),
+            score_sc: ScoringScratch::default(),
         }
     }
 }
@@ -157,6 +179,7 @@ impl Score {
     }
 }
 
+#[cfg(not(feature = "simd"))]
 #[inline(always)]
 fn inlier_reward_compact(
     ds: f64,
@@ -584,6 +607,7 @@ fn run_1d_hough_and_refine(
         0.0,
         inlier_tol_m,
         cfg,
+        &mut sc.score_sc,
     );
 
     if cfg.max_shift_m > 0.0 {
@@ -601,6 +625,7 @@ fn run_1d_hough_and_refine(
                         delta_s,
                         inlier_tol_m,
                         cfg,
+                        &mut sc.score_sc,
                     );
                     if score.is_better_than(best_score) {
                         best_score = score;
@@ -631,6 +656,7 @@ fn run_1d_hough_and_refine(
                     delta_s,
                     inlier_tol_m,
                     cfg,
+                    &mut sc.score_sc,
                 );
                 if score.is_better_than(best_score) {
                     best_score = score;
@@ -676,6 +702,7 @@ fn run_1d_hough_and_refine(
             refined,
             inlier_tol_m,
             cfg,
+            &mut sc.score_sc,
         );
         if score.is_better_than(best_score) || score.inliers >= best_score.inliers {
             best_shift = refined;
@@ -719,7 +746,85 @@ fn insert_top_shift_capped<const K: usize>(
     }
 }
 
+#[cfg(feature = "simd")]
+#[inline]
+fn finalize_mlesac_simd(
+    score_sc: &mut ScoringScratch,
+    has_dup: bool,
+    inv_tol2: f64,
+    inv_max_n2: f64,
+    inv_cal_sigma: f32,
+) -> Score {
+    let k = score_sc.ds.len();
+    if k == 0 {
+        return Score::zero();
+    }
+    if !has_dup {
+        let (mlesac, residual_sum) = crate::simd::score_mlesac_residuals_f32(
+            &score_sc.ds,
+            &score_sc.dn,
+            &score_sc.dcal,
+            &score_sc.scal,
+            inv_tol2 as f32,
+            inv_max_n2 as f32,
+            inv_cal_sigma,
+            None,
+        );
+        return Score {
+            inliers: k,
+            mlesac,
+            residual_sum,
+        };
+    }
+
+    score_sc.rew.resize(k, 0.0);
+    let _ = crate::simd::score_mlesac_residuals_f32(
+        &score_sc.ds,
+        &score_sc.dn,
+        &score_sc.dcal,
+        &score_sc.scal,
+        inv_tol2 as f32,
+        inv_max_n2 as f32,
+        inv_cal_sigma,
+        Some(&mut score_sc.rew),
+    );
+    let mut inliers = 0usize;
+    let mut mlesac = 0.0_f64;
+    let mut residual_sum = 0.0_f64;
+    let mut last_slot = u32::MAX;
+    let mut last_rew = 0.0_f64;
+    let mut last_err2 = f64::INFINITY;
+    for i in 0..k {
+        let sj = score_sc.slot[i];
+        let rew = score_sc.rew[i] as f64;
+        let ds_i = score_sc.ds[i] as f64;
+        let dn_i = score_sc.dn[i] as f64;
+        let err2 = ds_i * ds_i + dn_i * dn_i;
+        if sj == last_slot {
+            if rew > last_rew {
+                mlesac += rew - last_rew;
+                residual_sum += err2 - last_err2;
+                last_rew = rew;
+                last_err2 = err2;
+            }
+        } else {
+            inliers += 1;
+            mlesac += rew;
+            residual_sum += err2;
+            last_slot = sj;
+            last_rew = rew;
+            last_err2 = err2;
+        }
+    }
+    Score {
+        inliers,
+        mlesac,
+        residual_sum,
+    }
+}
+
 /// Monotonic O(M + N) MLESAC scorer for a 1D along-track shift hypothesis using compact arrays.
+#[allow(clippy::too_many_arguments)]
 fn score_1d_shift(
     slot_s: &[f64],
     slot_cal: &[f32],
@@ -728,6 +833,7 @@ fn score_1d_shift(
     delta_s: f64,
     tol: f64,
     cfg: &AlignConfig,
+    score_sc: &mut ScoringScratch,
 ) -> Score {
     let n = slot_s.len();
     let inv_tol2 = 1.0 / (tol * tol);
@@ -738,61 +844,105 @@ fn score_1d_shift(
         0.0
     };
 
-    let mut j = 0usize;
-    let mut inliers = 0usize;
-    let mut mlesac = 0.0_f64;
-    let mut residual_sum = 0.0_f64;
-    let mut last_slot: Option<usize> = None;
-    let mut last_err2 = f64::INFINITY;
-    let mut last_reward = 0.0_f64;
-
-    for d in cand {
-        let s_pred = d.s_raw + delta_s;
-        while j + 1 < n && slot_s[j + 1] < s_pred {
-            j += 1;
-        }
-        let mut best_j = j;
-        let mut best_err = abs_f64(s_pred - slot_s[j]);
-        if j + 1 < n {
-            let err_next = abs_f64(s_pred - slot_s[j + 1]);
-            if err_next < best_err {
-                best_err = err_next;
-                best_j = j + 1;
+    #[cfg(feature = "simd")]
+    {
+        score_sc.ds.clear();
+        score_sc.dn.clear();
+        score_sc.dcal.clear();
+        score_sc.scal.clear();
+        score_sc.slot.clear();
+        let mut j = 0usize;
+        let mut prev_slot = u32::MAX;
+        let mut has_dup = false;
+        for d in cand {
+            let s_pred = d.s_raw + delta_s;
+            while j + 1 < n && slot_s[j + 1] < s_pred {
+                j += 1;
+            }
+            let mut best_j = j;
+            let mut best_err = abs_f64(s_pred - slot_s[j]);
+            if j + 1 < n {
+                let err_next = abs_f64(s_pred - slot_s[j + 1]);
+                if err_next < best_err {
+                    best_err = err_next;
+                    best_j = j + 1;
+                }
+            }
+            if best_err <= tol && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0 {
+                let sj = best_j as u32;
+                if sj == prev_slot {
+                    has_dup = true;
+                }
+                prev_slot = sj;
+                score_sc.ds.push(best_err as f32);
+                score_sc.dn.push(d.n_raw as f32);
+                score_sc.dcal.push(d.caliper_m);
+                score_sc.scal.push(slot_cal[best_j]);
+                score_sc.slot.push(sj);
             }
         }
-        if best_err <= tol && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0 {
-            let err2 = best_err * best_err + d.n_raw * d.n_raw;
-            let rew = inlier_reward_compact(
-                best_err,
-                d.n_raw,
-                inv_tol2,
-                inv_max_n2,
-                d.caliper_m,
-                slot_cal[best_j],
-                inv_cal_sigma,
-            );
-            if last_slot == Some(best_j) {
-                if rew > last_reward {
-                    mlesac += rew - last_reward;
-                    residual_sum += err2 - last_err2;
+        finalize_mlesac_simd(score_sc, has_dup, inv_tol2, inv_max_n2, inv_cal_sigma)
+    }
+
+    #[cfg(not(feature = "simd"))]
+    {
+        let _ = score_sc;
+        let mut j = 0usize;
+        let mut inliers = 0usize;
+        let mut mlesac = 0.0_f64;
+        let mut residual_sum = 0.0_f64;
+        let mut last_slot: Option<usize> = None;
+        let mut last_err2 = f64::INFINITY;
+        let mut last_reward = 0.0_f64;
+
+        for d in cand {
+            let s_pred = d.s_raw + delta_s;
+            while j + 1 < n && slot_s[j + 1] < s_pred {
+                j += 1;
+            }
+            let mut best_j = j;
+            let mut best_err = abs_f64(s_pred - slot_s[j]);
+            if j + 1 < n {
+                let err_next = abs_f64(s_pred - slot_s[j + 1]);
+                if err_next < best_err {
+                    best_err = err_next;
+                    best_j = j + 1;
+                }
+            }
+            if best_err <= tol && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0 {
+                let err2 = best_err * best_err + d.n_raw * d.n_raw;
+                let rew = inlier_reward_compact(
+                    best_err,
+                    d.n_raw,
+                    inv_tol2,
+                    inv_max_n2,
+                    d.caliper_m,
+                    slot_cal[best_j],
+                    inv_cal_sigma,
+                );
+                if last_slot == Some(best_j) {
+                    if rew > last_reward {
+                        mlesac += rew - last_reward;
+                        residual_sum += err2 - last_err2;
+                        last_reward = rew;
+                        last_err2 = err2;
+                    }
+                } else {
+                    inliers += 1;
+                    mlesac += rew;
+                    residual_sum += err2;
+                    last_slot = Some(best_j);
                     last_reward = rew;
                     last_err2 = err2;
                 }
-            } else {
-                inliers += 1;
-                mlesac += rew;
-                residual_sum += err2;
-                last_slot = Some(best_j);
-                last_reward = rew;
-                last_err2 = err2;
             }
         }
-    }
 
-    Score {
-        inliers,
-        mlesac,
-        residual_sum,
+        Score {
+            inliers,
+            mlesac,
+            residual_sum,
+        }
     }
 }
 
@@ -852,6 +1002,7 @@ fn refine_se2_kabsch(
     cfg: &AlignConfig,
     max_iters: usize,
     pairs: &mut Vec<(usize, usize, f64)>,
+    score_sc: &mut ScoringScratch,
 ) {
     let slots = frame.slots();
     let max_skew = cfg.max_heading_skew_rad;
@@ -864,6 +1015,7 @@ fn refine_se2_kabsch(
             inlier_tol_m,
             cfg.max_cross_track_m,
             pairs,
+            score_sc,
         );
         if pairs.len() < 2 {
             break;
@@ -879,7 +1031,7 @@ fn refine_se2_kabsch(
         if let Some(refined) = kabsch_2d_pairs(cand, slots, &pairs[..keep], max_skew) {
             let dtheta = abs_f64(refined.theta_rad - best_xf.theta_rad);
             let dtrans = abs_f64(refined.tx_m - best_xf.tx_m) + abs_f64(refined.ty_m - best_xf.ty_m);
-            let score = score_se2(frame, cand, refined, inlier_tol_m, cfg);
+            let score = score_se2(frame, cand, refined, inlier_tol_m, cfg, score_sc);
             if score.is_better_than(*best_score) {
                 *best_xf = refined;
                 *best_score = score;
@@ -918,9 +1070,21 @@ fn run_se2_ransac(
 
     sc.cand_se2.clear();
     sc.cand_se2.reserve(sc.items.len());
+    #[cfg(feature = "simd")]
+    {
+        sc.score_sc.proj_x.clear();
+        sc.score_sc.proj_y.clear();
+        sc.score_sc.proj_x.reserve(sc.items.len());
+        sc.score_sc.proj_y.reserve(sc.items.len());
+    }
     for &d in &sc.items {
         if abs_f64(d.n_raw) <= max_raw_n {
             sc.cand_se2.push(d);
+            #[cfg(feature = "simd")]
+            {
+                sc.score_sc.proj_x.push(d.x_m);
+                sc.score_sc.proj_y.push(d.y_m);
+            }
         }
     }
 
@@ -951,6 +1115,16 @@ fn run_se2_ransac(
     let mut best_intercept = 0.0_f64;
     let mut best_line_inliers = 0usize;
     let slope_tol = cfg.max_cross_track_m.min(0.45);
+    #[cfg(feature = "simd")]
+    let (sub_s_f32, sub_n_f32) = {
+        let mut s_arr = [0.0_f32; 32];
+        let mut n_arr = [0.0_f32; 32];
+        for (k, d) in sub.iter().enumerate() {
+            s_arr[k] = d.s_raw as f32;
+            n_arr[k] = d.n_raw as f32;
+        }
+        (s_arr, n_arr)
+    };
 
     for _ in 0..28 {
         let mut a = rng.gen_range(sub.len());
@@ -970,12 +1144,24 @@ fn run_se2_ransac(
             continue;
         }
         let intercept = sub[a].n_raw - slope * sub[a].s_raw;
-        let mut count = 0usize;
-        for d in sub {
-            if abs_f64(d.n_raw - (intercept + slope * d.s_raw)) <= slope_tol {
-                count += 1;
+        #[cfg(feature = "simd")]
+        let count = crate::simd::count_line_inliers_f32(
+            &sub_s_f32[..sub_len],
+            &sub_n_f32[..sub_len],
+            slope as f32,
+            intercept as f32,
+            slope_tol as f32,
+        );
+        #[cfg(not(feature = "simd"))]
+        let count = {
+            let mut c = 0usize;
+            for d in sub {
+                if abs_f64(d.n_raw - (intercept + slope * d.s_raw)) <= slope_tol {
+                    c += 1;
+                }
             }
-        }
+            c
+        };
         if count > best_line_inliers {
             best_line_inliers = count;
             best_slope = slope;
@@ -1038,6 +1224,34 @@ fn run_se2_ransac(
             let b_u = (base_tx - ax0) * tx0 + (base_ty - ay0) * ty0;
             let b_n = -(base_tx - ax0) * ty0 + (base_ty - ay0) * tx0;
 
+            #[cfg(feature = "simd")]
+            {
+                let m = sc.cand_se2.len();
+                sc.score_sc.proj_u.resize(m, 0.0);
+                sc.score_sc.proj_n.resize(m, 0.0);
+                crate::simd::project_affine_f64_batch(
+                    &sc.score_sc.proj_x,
+                    &sc.score_sc.proj_y,
+                    a_ux,
+                    a_uy,
+                    b_u,
+                    b_n,
+                    &mut sc.score_sc.proj_u,
+                    &mut sc.score_sc.proj_n,
+                );
+                for (i, &d) in sc.cand_se2.iter().enumerate() {
+                    let n_rot = sc.score_sc.proj_n[i];
+                    if abs_f64(n_rot) <= corridor_tol {
+                        sc.rot_cand.push(DetItem {
+                            s_raw: sc.score_sc.proj_u[i],
+                            n_raw: n_rot,
+                            ..d
+                        });
+                    }
+                }
+            }
+
+            #[cfg(not(feature = "simd"))]
             for &d in &sc.cand_se2 {
                 let n_rot = -a_uy * d.x_m + a_ux * d.y_m + b_n;
                 if abs_f64(n_rot) <= corridor_tol {
@@ -1099,6 +1313,7 @@ fn run_se2_ransac(
                     ds,
                     inlier_tol_m,
                     cfg,
+                    &mut sc.score_sc,
                 );
                 if s1d.inliers > best_1d_inliers {
                     best_1d_inliers = s1d.inliers;
@@ -1135,7 +1350,7 @@ fn run_se2_ransac(
                     tx_m: base_tx + ds * mid_tx,
                     ty_m: base_ty + ds * mid_ty,
                 };
-                let score = score_se2(frame, &sc.cand_se2, xf, inlier_tol_m, cfg);
+                let score = score_se2(frame, &sc.cand_se2, xf, inlier_tol_m, cfg, &mut sc.score_sc);
                 if score.is_better_than(best_score) {
                     best_score = score;
                     best_xf = xf;
@@ -1156,6 +1371,7 @@ fn run_se2_ransac(
             cfg,
             3,
             &mut sc.pairs,
+            &mut sc.score_sc,
         );
     }
 
@@ -1171,6 +1387,7 @@ fn run_se2_ransac(
             inlier_tol_m,
             cfg,
             &mut sc.pairs,
+            &mut sc.score_sc,
         );
     }
 
@@ -1276,7 +1493,14 @@ fn run_se2_ransac(
                         cfg.max_cross_track_m,
                     );
                     if sub_cnt + 2 >= best_sub_inliers {
-                        let score = score_se2(frame, &sc.cand_se2, xf, inlier_tol_m, cfg);
+                        let score = score_se2(
+                            frame,
+                            &sc.cand_se2,
+                            xf,
+                            inlier_tol_m,
+                            cfg,
+                            &mut sc.score_sc,
+                        );
                         if score.is_better_than(best_score) {
                             best_score = score;
                             best_xf = Se2Transform {
@@ -1302,6 +1526,7 @@ fn run_se2_ransac(
                 cfg,
                 3,
                 &mut sc.pairs,
+                &mut sc.score_sc,
             );
             if best_score.inliers >= 4
                 && frame.max_chord_dev_m() > 0.15
@@ -1316,6 +1541,7 @@ fn run_se2_ransac(
                     inlier_tol_m,
                     cfg,
                     &mut sc.pairs,
+                    &mut sc.score_sc,
                 );
             }
         }
@@ -1364,6 +1590,7 @@ fn disambiguate_curved_arc_aliases(
     inlier_tol_m: f64,
     cfg: &AlignConfig,
     pairs: &mut Vec<(usize, usize, f64)>,
+    score_sc: &mut ScoringScratch,
 ) {
     let row_len = frame.total_length_m();
     let mid_s = 0.5 * row_len;
@@ -1406,7 +1633,7 @@ fn disambiguate_curved_arc_aliases(
             ty_m: ty,
         };
 
-        let score = score_se2(frame, cand, xf_slid, inlier_tol_m, cfg);
+        let score = score_se2(frame, cand, xf_slid, inlier_tol_m, cfg, score_sc);
         if score.is_better_than(*best_score) {
             *best_score = score;
             *best_xf = xf_slid;
@@ -1415,7 +1642,17 @@ fn disambiguate_curved_arc_aliases(
     }
 
     if improved {
-        refine_se2_kabsch(frame, cand, best_xf, best_score, inlier_tol_m, cfg, 3, pairs);
+        refine_se2_kabsch(
+            frame,
+            cand,
+            best_xf,
+            best_score,
+            inlier_tol_m,
+            cfg,
+            3,
+            pairs,
+            score_sc,
+        );
     }
 }
 
@@ -1652,6 +1889,7 @@ fn score_se2(
     xf: Se2Transform,
     inlier_tol_m: f64,
     cfg: &AlignConfig,
+    score_sc: &mut ScoringScratch,
 ) -> Score {
     let slots = frame.slots();
     let slot_cal = frame.slot_caliper();
@@ -1667,124 +1905,274 @@ fn score_se2(
         0.0
     };
 
-    let mut j = 0usize;
-    let mut inliers = 0usize;
-    let mut mlesac = 0.0_f64;
-    let mut residual_sum = 0.0_f64;
-    let mut last_slot: Option<usize> = None;
-    let mut last_err2 = f64::INFINITY;
-    let mut last_reward = 0.0_f64;
+    #[cfg(feature = "simd")]
+    {
+        score_sc.ds.clear();
+        score_sc.dn.clear();
+        score_sc.dcal.clear();
+        score_sc.scal.clear();
+        score_sc.slot.clear();
+        let mut j = 0usize;
+        let mut prev_slot = u32::MAX;
+        let mut has_dup = false;
 
-    if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
-        let slot_u = frame.slot_chord_u();
-        let (ax0, ay0, tx0, ty0) = frame.chord_basis();
-        let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
-        let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
-        let b_u = (xf.tx_m - ax0) * tx0 + (xf.ty_m - ay0) * ty0;
-        let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
-        let approx_n_gate = cfg.max_cross_track_m + 0.20;
+        if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
+            let slot_u = frame.slot_chord_u();
+            let (ax0, ay0, tx0, ty0) = frame.chord_basis();
+            let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
+            let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
+            let b_u = (xf.tx_m - ax0) * tx0 + (xf.ty_m - ay0) * ty0;
+            let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
 
-        for d in cand {
-            let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
-            if abs_f64(n_approx) > approx_n_gate {
-                continue;
-            }
-            let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
-            while j + 1 < n && slot_u[j + 1] < u_q {
-                j += 1;
-            }
-            while j > 0 && slot_u[j] > u_q {
-                j -= 1;
-            }
-            let best_j = if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
-                j + 1
+            let m = cand.len();
+            debug_assert_eq!(score_sc.proj_x.len(), m);
+            debug_assert_eq!(score_sc.proj_y.len(), m);
+            score_sc.proj_u.resize(m, 0.0);
+            score_sc.proj_n.resize(m, 0.0);
+            crate::simd::project_affine_f64_batch(
+                &score_sc.proj_x,
+                &score_sc.proj_y,
+                a_ux,
+                a_uy,
+                b_u,
+                b_n,
+                &mut score_sc.proj_u,
+                &mut score_sc.proj_n,
+            );
+
+            if frame.is_straight() {
+                for (i, d) in cand.iter().enumerate() {
+                    let dn = score_sc.proj_n[i];
+                    if abs_f64(dn) > cfg.max_cross_track_m {
+                        continue;
+                    }
+                    let u_q = score_sc.proj_u[i];
+                    while j + 1 < n && slot_u[j + 1] < u_q {
+                        j += 1;
+                    }
+                    while j > 0 && slot_u[j] > u_q {
+                        j -= 1;
+                    }
+                    let best_j =
+                        if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                            j + 1
+                        } else {
+                            j
+                        };
+                    let ds = u_q - slot_u[best_j];
+                    if abs_f64(ds) <= inlier_tol_m
+                        && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                    {
+                        let sj = best_j as u32;
+                        if sj == prev_slot {
+                            has_dup = true;
+                        }
+                        prev_slot = sj;
+                        score_sc.ds.push(ds as f32);
+                        score_sc.dn.push(dn as f32);
+                        score_sc.dcal.push(d.caliper_m);
+                        score_sc.scal.push(slot_cal[best_j]);
+                        score_sc.slot.push(sj);
+                    }
+                }
             } else {
-                j
-            };
-
-            let (qx, qy) = xf.apply(d.x_m, d.y_m);
-            let dx = qx - slots[best_j].x_m;
-            let dy = qy - slots[best_j].y_m;
-            let ds = dx * stx[best_j] + dy * sty[best_j];
-            let dn = -sty[best_j] * dx + stx[best_j] * dy;
-
-            if abs_f64(ds) <= inlier_tol_m
-                && abs_f64(dn) <= cfg.max_cross_track_m
-                && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
-            {
-                let err2 = ds * ds + dn * dn;
-                let rew = inlier_reward_compact(
-                    ds,
-                    dn,
-                    inv_tol2,
-                    inv_max_n2,
-                    d.caliper_m,
-                    slot_cal[best_j],
-                    inv_cal_sigma,
-                );
-                if last_slot == Some(best_j) {
-                    if rew > last_reward {
-                        mlesac += rew - last_reward;
-                        residual_sum += err2 - last_err2;
-                        last_reward = rew;
-                        last_err2 = err2;
+                let approx_n_gate = cfg.max_cross_track_m + 0.20;
+                for (i, d) in cand.iter().enumerate() {
+                    if abs_f64(score_sc.proj_n[i]) > approx_n_gate {
+                        continue;
                     }
-                } else {
-                    inliers += 1;
-                    mlesac += rew;
-                    residual_sum += err2;
-                    last_slot = Some(best_j);
-                    last_reward = rew;
-                    last_err2 = err2;
+                    let u_q = score_sc.proj_u[i];
+                    while j + 1 < n && slot_u[j + 1] < u_q {
+                        j += 1;
+                    }
+                    while j > 0 && slot_u[j] > u_q {
+                        j -= 1;
+                    }
+                    let best_j =
+                        if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                            j + 1
+                        } else {
+                            j
+                        };
+                    let (qx, qy) = xf.apply(d.x_m, d.y_m);
+                    let dx = qx - slots[best_j].x_m;
+                    let dy = qy - slots[best_j].y_m;
+                    let ds = dx * stx[best_j] + dy * sty[best_j];
+                    let dn = -sty[best_j] * dx + stx[best_j] * dy;
+                    if abs_f64(ds) <= inlier_tol_m
+                        && abs_f64(dn) <= cfg.max_cross_track_m
+                        && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                    {
+                        let sj = best_j as u32;
+                        if sj == prev_slot {
+                            has_dup = true;
+                        }
+                        prev_slot = sj;
+                        score_sc.ds.push(ds as f32);
+                        score_sc.dn.push(dn as f32);
+                        score_sc.dcal.push(d.caliper_m);
+                        score_sc.scal.push(slot_cal[best_j]);
+                        score_sc.slot.push(sj);
+                    }
+                }
+            }
+        } else {
+            for d in cand {
+                let (qx, qy) = xf.apply(d.x_m, d.y_m);
+                let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);
+                let dx = qx - slots[best_j].x_m;
+                let dy = qy - slots[best_j].y_m;
+                let ds = dx * stx[best_j] + dy * sty[best_j];
+                let dn = -sty[best_j] * dx + stx[best_j] * dy;
+                if abs_f64(ds) <= inlier_tol_m
+                    && abs_f64(dn) <= cfg.max_cross_track_m
+                    && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                {
+                    let sj = best_j as u32;
+                    if sj == prev_slot {
+                        has_dup = true;
+                    }
+                    prev_slot = sj;
+                    score_sc.ds.push(ds as f32);
+                    score_sc.dn.push(dn as f32);
+                    score_sc.dcal.push(d.caliper_m);
+                    score_sc.scal.push(slot_cal[best_j]);
+                    score_sc.slot.push(sj);
                 }
             }
         }
-    } else {
-        for d in cand {
-            let (qx, qy) = xf.apply(d.x_m, d.y_m);
-            let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);
-            let dx = qx - slots[best_j].x_m;
-            let dy = qy - slots[best_j].y_m;
-            let ds = dx * stx[best_j] + dy * sty[best_j];
-            let dn = -sty[best_j] * dx + stx[best_j] * dy;
-
-            if abs_f64(ds) <= inlier_tol_m
-                && abs_f64(dn) <= cfg.max_cross_track_m
-                && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
-            {
-                let err2 = ds * ds + dn * dn;
-                let rew = inlier_reward_compact(
-                    ds,
-                    dn,
-                    inv_tol2,
-                    inv_max_n2,
-                    d.caliper_m,
-                    slot_cal[best_j],
-                    inv_cal_sigma,
-                );
-                if last_slot == Some(best_j) {
-                    if rew > last_reward {
-                        mlesac += rew - last_reward;
-                        residual_sum += err2 - last_err2;
-                        last_reward = rew;
-                        last_err2 = err2;
-                    }
-                } else {
-                    inliers += 1;
-                    mlesac += rew;
-                    residual_sum += err2;
-                    last_slot = Some(best_j);
-                    last_reward = rew;
-                    last_err2 = err2;
-                }
-            }
-        }
+        finalize_mlesac_simd(score_sc, has_dup, inv_tol2, inv_max_n2, inv_cal_sigma)
     }
 
-    Score {
-        inliers,
-        mlesac,
-        residual_sum,
+    #[cfg(not(feature = "simd"))]
+    {
+        let _ = score_sc;
+        let mut j = 0usize;
+        let mut inliers = 0usize;
+        let mut mlesac = 0.0_f64;
+        let mut residual_sum = 0.0_f64;
+        let mut last_slot: Option<usize> = None;
+        let mut last_err2 = f64::INFINITY;
+        let mut last_reward = 0.0_f64;
+
+        if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
+            let slot_u = frame.slot_chord_u();
+            let (ax0, ay0, tx0, ty0) = frame.chord_basis();
+            let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
+            let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
+            let b_u = (xf.tx_m - ax0) * tx0 + (xf.ty_m - ay0) * ty0;
+            let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
+            let approx_n_gate = cfg.max_cross_track_m + 0.20;
+
+            for d in cand {
+                let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
+                if abs_f64(n_approx) > approx_n_gate {
+                    continue;
+                }
+                let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
+                while j + 1 < n && slot_u[j + 1] < u_q {
+                    j += 1;
+                }
+                while j > 0 && slot_u[j] > u_q {
+                    j -= 1;
+                }
+                let best_j =
+                    if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                        j + 1
+                    } else {
+                        j
+                    };
+
+                let (ds, dn) = if frame.is_straight() {
+                    (u_q - slot_u[best_j], n_approx)
+                } else {
+                    let (qx, qy) = xf.apply(d.x_m, d.y_m);
+                    let dx = qx - slots[best_j].x_m;
+                    let dy = qy - slots[best_j].y_m;
+                    (
+                        dx * stx[best_j] + dy * sty[best_j],
+                        -sty[best_j] * dx + stx[best_j] * dy,
+                    )
+                };
+
+                if abs_f64(ds) <= inlier_tol_m
+                    && abs_f64(dn) <= cfg.max_cross_track_m
+                    && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                {
+                    let err2 = ds * ds + dn * dn;
+                    let rew = inlier_reward_compact(
+                        ds,
+                        dn,
+                        inv_tol2,
+                        inv_max_n2,
+                        d.caliper_m,
+                        slot_cal[best_j],
+                        inv_cal_sigma,
+                    );
+                    if last_slot == Some(best_j) {
+                        if rew > last_reward {
+                            mlesac += rew - last_reward;
+                            residual_sum += err2 - last_err2;
+                            last_reward = rew;
+                            last_err2 = err2;
+                        }
+                    } else {
+                        inliers += 1;
+                        mlesac += rew;
+                        residual_sum += err2;
+                        last_slot = Some(best_j);
+                        last_reward = rew;
+                        last_err2 = err2;
+                    }
+                }
+            }
+        } else {
+            for d in cand {
+                let (qx, qy) = xf.apply(d.x_m, d.y_m);
+                let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);
+                let dx = qx - slots[best_j].x_m;
+                let dy = qy - slots[best_j].y_m;
+                let ds = dx * stx[best_j] + dy * sty[best_j];
+                let dn = -sty[best_j] * dx + stx[best_j] * dy;
+
+                if abs_f64(ds) <= inlier_tol_m
+                    && abs_f64(dn) <= cfg.max_cross_track_m
+                    && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                {
+                    let err2 = ds * ds + dn * dn;
+                    let rew = inlier_reward_compact(
+                        ds,
+                        dn,
+                        inv_tol2,
+                        inv_max_n2,
+                        d.caliper_m,
+                        slot_cal[best_j],
+                        inv_cal_sigma,
+                    );
+                    if last_slot == Some(best_j) {
+                        if rew > last_reward {
+                            mlesac += rew - last_reward;
+                            residual_sum += err2 - last_err2;
+                            last_reward = rew;
+                            last_err2 = err2;
+                        }
+                    } else {
+                        inliers += 1;
+                        mlesac += rew;
+                        residual_sum += err2;
+                        last_slot = Some(best_j);
+                        last_reward = rew;
+                        last_err2 = err2;
+                    }
+                }
+            }
+        }
+
+        Score {
+            inliers,
+            mlesac,
+            residual_sum,
+        }
     }
 }
 
@@ -1795,6 +2183,7 @@ fn collect_se2_inlier_pairs(
     inlier_tol_m: f64,
     max_cross_track_m: f64,
     out: &mut Vec<(usize, usize, f64)>,
+    score_sc: &mut ScoringScratch,
 ) {
     let slots = frame.slots();
     let slot_flags = frame.slot_flags();
@@ -1815,52 +2204,132 @@ fn collect_se2_inlier_pairs(
         let b_n = -(xf.tx_m - ax0) * ty0 + (xf.ty_m - ay0) * tx0;
         let approx_n_gate = max_cross_track_m + 0.20;
 
-        for (i, d) in cand.iter().enumerate() {
-            let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
-            if abs_f64(n_approx) > approx_n_gate {
-                continue;
-            }
-            let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
-            while j + 1 < n && slot_u[j + 1] < u_q {
-                j += 1;
-            }
-            while j > 0 && slot_u[j] > u_q {
-                j -= 1;
-            }
-            let best_j = if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
-                j + 1
-            } else {
-                j
-            };
-
-            let (qx, qy) = xf.apply(d.x_m, d.y_m);
-            let dx = qx - slots[best_j].x_m;
-            let dy = qy - slots[best_j].y_m;
-            let ds = dx * stx[best_j] + dy * sty[best_j];
-            let dn = -sty[best_j] * dx + stx[best_j] * dy;
-
-            if abs_f64(ds) <= inlier_tol_m
-                && abs_f64(dn) <= max_cross_track_m
-                && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
-            {
-                let err2 = ds * ds + dn * dn;
-                if last_slot == Some(best_j) {
-                    if err2 < last_err2 {
-                        if let Some(last) = out.last_mut() {
-                            *last = (i, best_j, err2);
+        #[cfg(feature = "simd")]
+        {
+            let m = cand.len();
+            debug_assert_eq!(score_sc.proj_x.len(), m);
+            debug_assert_eq!(score_sc.proj_y.len(), m);
+            score_sc.proj_u.resize(m, 0.0);
+            score_sc.proj_n.resize(m, 0.0);
+            crate::simd::project_affine_f64_batch(
+                &score_sc.proj_x,
+                &score_sc.proj_y,
+                a_ux,
+                a_uy,
+                b_u,
+                b_n,
+                &mut score_sc.proj_u,
+                &mut score_sc.proj_n,
+            );
+            for (i, d) in cand.iter().enumerate() {
+                let n_approx = score_sc.proj_n[i];
+                if abs_f64(n_approx) > approx_n_gate {
+                    continue;
+                }
+                let u_q = score_sc.proj_u[i];
+                while j + 1 < n && slot_u[j + 1] < u_q {
+                    j += 1;
+                }
+                while j > 0 && slot_u[j] > u_q {
+                    j -= 1;
+                }
+                let best_j =
+                    if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                        j + 1
+                    } else {
+                        j
+                    };
+                let (ds, dn) = if frame.is_straight() {
+                    (u_q - slot_u[best_j], n_approx)
+                } else {
+                    let (qx, qy) = xf.apply(d.x_m, d.y_m);
+                    let dx = qx - slots[best_j].x_m;
+                    let dy = qy - slots[best_j].y_m;
+                    (
+                        dx * stx[best_j] + dy * sty[best_j],
+                        -sty[best_j] * dx + stx[best_j] * dy,
+                    )
+                };
+                if abs_f64(ds) <= inlier_tol_m
+                    && abs_f64(dn) <= max_cross_track_m
+                    && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                {
+                    let err2 = ds * ds + dn * dn;
+                    if last_slot == Some(best_j) {
+                        if err2 < last_err2 {
+                            if let Some(last) = out.last_mut() {
+                                *last = (i, best_j, err2);
+                            }
+                            last_err2 = err2;
                         }
+                    } else {
+                        out.push((i, best_j, err2));
+                        last_slot = Some(best_j);
                         last_err2 = err2;
                     }
-                } else {
-                    out.push((i, best_j, err2));
-                    last_slot = Some(best_j);
-                    last_err2 = err2;
                 }
             }
+            return;
         }
-        return;
+
+        #[cfg(not(feature = "simd"))]
+        {
+            let _ = score_sc;
+            for (i, d) in cand.iter().enumerate() {
+                let n_approx = -a_uy * d.x_m + a_ux * d.y_m + b_n;
+                if abs_f64(n_approx) > approx_n_gate {
+                    continue;
+                }
+                let u_q = a_ux * d.x_m + a_uy * d.y_m + b_u;
+                while j + 1 < n && slot_u[j + 1] < u_q {
+                    j += 1;
+                }
+                while j > 0 && slot_u[j] > u_q {
+                    j -= 1;
+                }
+                let best_j =
+                    if j + 1 < n && abs_f64(slot_u[j + 1] - u_q) < abs_f64(u_q - slot_u[j]) {
+                        j + 1
+                    } else {
+                        j
+                    };
+
+                let (ds, dn) = if frame.is_straight() {
+                    (u_q - slot_u[best_j], n_approx)
+                } else {
+                    let (qx, qy) = xf.apply(d.x_m, d.y_m);
+                    let dx = qx - slots[best_j].x_m;
+                    let dy = qy - slots[best_j].y_m;
+                    (
+                        dx * stx[best_j] + dy * sty[best_j],
+                        -sty[best_j] * dx + stx[best_j] * dy,
+                    )
+                };
+
+                if abs_f64(ds) <= inlier_tol_m
+                    && abs_f64(dn) <= max_cross_track_m
+                    && (slot_flags[best_j] & FLAG_EXPECTED_EMPTY) == 0
+                {
+                    let err2 = ds * ds + dn * dn;
+                    if last_slot == Some(best_j) {
+                        if err2 < last_err2 {
+                            if let Some(last) = out.last_mut() {
+                                *last = (i, best_j, err2);
+                            }
+                            last_err2 = err2;
+                        }
+                    } else {
+                        out.push((i, best_j, err2));
+                        last_slot = Some(best_j);
+                        last_err2 = err2;
+                    }
+                }
+            }
+            return;
+        }
     }
 
+    let _ = score_sc;
     for (i, d) in cand.iter().enumerate() {
         let (qx, qy) = xf.apply(d.x_m, d.y_m);
         let best_j = advance_nearest_slot_2d(slots, qx, qy, &mut j);

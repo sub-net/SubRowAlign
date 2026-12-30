@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sub_rowalign_core::{
-    align_row, align_row_with_scratch, AlignConfig, OdomStep, PlantingSlot, Pose2D, PoseStd,
-    RowAlignWorkspace, SeeTreeConfig, SeeTreeFilter, TrunkDetection,
+    active_simd_backend, align_row, align_row_with_scratch, align_rows_parallel, AlignConfig,
+    OdomStep, PlantingSlot, Pose2D, PoseStd, RowAlignWorkspace, SeeTreeConfig, SeeTreeFilter,
+    TrunkDetection,
 };
 
 use crate::sim::{generate_row, observe_local_trunks, Rng, RowSimConfig};
@@ -43,6 +44,7 @@ fn compute_stats(samples: &mut [f64]) -> LatencyStats {
 
 #[derive(Debug, Serialize)]
 pub struct BenchReport {
+    pub simd_backend: String,
     pub batch_total_slots: usize,
     pub batch_rows: usize,
     pub batch_median_ms: f64,
@@ -51,6 +53,10 @@ pub struct BenchReport {
     pub batch_workspace_median_ms: f64,
     pub batch_workspace_stats: LatencyStats,
     pub batch_workspace_slots_per_sec: f64,
+    pub batch_parallel_threads: usize,
+    pub batch_parallel_median_ms: f64,
+    pub batch_parallel_stats: LatencyStats,
+    pub batch_parallel_slots_per_sec: f64,
     pub batch_gate_ms: f64,
     pub batch_passed: bool,
     pub seetree_particles: usize,
@@ -61,6 +67,11 @@ pub struct BenchReport {
     pub seetree_steps_per_sec: f64,
     pub seetree_gate_ms: f64,
     pub seetree_passed: bool,
+    pub seetree_4096_particles: usize,
+    pub seetree_4096_steps: usize,
+    pub seetree_4096_mean_step_ms: f64,
+    pub seetree_4096_step_stats: LatencyStats,
+    pub seetree_4096_steps_per_sec: f64,
     pub all_passed: bool,
 }
 
@@ -163,6 +174,36 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         0.0
     };
 
+    // 1c. Same 100-row orchard across all available CPU cores via align_rows_parallel.
+    let batch_parallel_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let row_refs: Vec<(&[PlantingSlot], &[TrunkDetection])> = rows_data
+        .iter()
+        .map(|(slots, dets)| (slots.as_slice(), dets.as_slice()))
+        .collect();
+    {
+        let res = align_rows_parallel(black_box(&row_refs), black_box(&cfg), 0)
+            .map_err(|e| format!("bench batch parallel warmup failed: {e}"))?;
+        black_box(res.len());
+    }
+    let mut batch_par_times_ms = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        let res = align_rows_parallel(black_box(&row_refs), black_box(&cfg), 0)
+            .map_err(|e| format!("bench batch parallel failed: {e}"))?;
+        let total_assigned: usize = res.iter().map(|r| r.assignments.len()).sum();
+        black_box(total_assigned);
+        batch_par_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let batch_parallel_stats = compute_stats(&mut batch_par_times_ms);
+    let batch_parallel_median_ms = batch_parallel_stats.p50_ms;
+    let batch_parallel_slots_per_sec = if batch_parallel_median_ms > 0.0 {
+        (total_slots as f64) / (batch_parallel_median_ms / 1000.0)
+    } else {
+        0.0
+    };
+
     // 2. Online SeeTree particle filter: 512 particles, 8 visible trunks per step.
     let mut map_slots = Vec::with_capacity(1000);
     for (slots, _) in rows_data.iter().take(6) {
@@ -231,10 +272,53 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         0.0
     };
 
+    // 2b. Wide-prior global SeeTree particle filter: 4,096 particles, 8 visible trunks per step.
+    let mut pf_4096 = SeeTreeFilter::with_config(
+        &map_slots,
+        Pose2D {
+            x_m: 10.0,
+            y_m: 1.7,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 15.0,
+            y_m: 5.0,
+            theta_rad: 0.50,
+        },
+        4096,
+        0x5345_4554_B34C_4096u64,
+        SeeTreeConfig::default(),
+    )
+    .map_err(|e| format!("bench SeeTree 4096p init failed: {e}"))?;
+
+    let warmup_4096 = 5usize;
+    let measured_4096 = 50usize;
+    for (odom, obs) in step_inputs.iter().take(warmup_4096) {
+        pf_4096.predict(black_box(*odom));
+        black_box(pf_4096.update(black_box(obs)));
+    }
+    let mut step_4096_times_ms = Vec::with_capacity(measured_4096);
+    let t0_4096 = Instant::now();
+    for (odom, obs) in step_inputs.iter().skip(warmup_4096).take(measured_4096) {
+        let ts = Instant::now();
+        pf_4096.predict(black_box(*odom));
+        black_box(pf_4096.update(black_box(obs)));
+        step_4096_times_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
+    }
+    let elapsed_4096_ms = t0_4096.elapsed().as_secs_f64() * 1000.0;
+    let seetree_4096_mean_step_ms = elapsed_4096_ms / (measured_4096 as f64);
+    let seetree_4096_step_stats = compute_stats(&mut step_4096_times_ms);
+    let seetree_4096_steps_per_sec = if seetree_4096_mean_step_ms > 0.0 {
+        1000.0 / seetree_4096_mean_step_ms
+    } else {
+        0.0
+    };
+
     let batch_passed = batch_median_ms < BATCH_GATE_MS;
     let seetree_passed = seetree_mean_step_ms < SEETREE_STEP_GATE_MS;
 
     Ok(BenchReport {
+        simd_backend: active_simd_backend().to_string(),
         batch_total_slots: total_slots,
         batch_rows: rows_data.len(),
         batch_median_ms,
@@ -243,6 +327,10 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         batch_workspace_median_ms,
         batch_workspace_stats,
         batch_workspace_slots_per_sec,
+        batch_parallel_threads,
+        batch_parallel_median_ms,
+        batch_parallel_stats,
+        batch_parallel_slots_per_sec,
         batch_gate_ms: BATCH_GATE_MS,
         batch_passed,
         seetree_particles: 512,
@@ -253,6 +341,11 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         seetree_steps_per_sec,
         seetree_gate_ms: SEETREE_STEP_GATE_MS,
         seetree_passed,
+        seetree_4096_particles: 4096,
+        seetree_4096_steps: measured_4096,
+        seetree_4096_mean_step_ms,
+        seetree_4096_step_stats,
+        seetree_4096_steps_per_sec,
         all_passed: batch_passed && seetree_passed,
     })
 }

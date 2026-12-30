@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use crate::math::{abs_f64 as math_abs_f64, fast_inv_sqrt_f64};
-use crate::types::{AlignError, PlantingSlot};
+use crate::types::{AlignError, PlantingSlot, TrunkDetection};
 
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
@@ -70,6 +70,16 @@ pub struct RowFrame {
     total_length_m: f64,
     /// Median consecutive slot spacing in metres.
     median_spacing_m: f64,
+    #[cfg(feature = "simd")]
+    seg_dx: Vec<f64>,
+    #[cfg(feature = "simd")]
+    seg_dy: Vec<f64>,
+    #[cfg(feature = "simd")]
+    seg_len_tmp: Vec<f64>,
+    #[cfg(feature = "simd")]
+    seg_tx_tmp: Vec<f64>,
+    #[cfg(feature = "simd")]
+    seg_ty_tmp: Vec<f64>,
 }
 
 impl RowFrame {
@@ -169,6 +179,55 @@ impl RowFrame {
             self.slot_flags.push(slot.flags);
         }
 
+        #[cfg(feature = "simd")]
+        {
+            let m = n - 1;
+            self.seg_dx.clear();
+            self.seg_dy.clear();
+            self.seg_dx.reserve(m);
+            self.seg_dy.reserve(m);
+            for k in 0..m {
+                let a = self.slots[k];
+                let b = self.slots[k + 1];
+                let dx = b.x_m - a.x_m;
+                let dy = b.y_m - a.y_m;
+                let d2 = dx * dx + dy * dy;
+                if !d2.is_finite() || d2 <= 1e-18 {
+                    return Err(AlignError::DegenerateRowGeometry);
+                }
+                self.seg_dx.push(dx);
+                self.seg_dy.push(dy);
+            }
+            self.seg_len_tmp.resize(m, 0.0);
+            self.seg_tx_tmp.resize(m, 0.0);
+            self.seg_ty_tmp.resize(m, 0.0);
+            crate::simd::normalize_segments_f64(
+                &self.seg_dx,
+                &self.seg_dy,
+                &mut self.seg_len_tmp,
+                &mut self.seg_tx_tmp,
+                &mut self.seg_ty_tmp,
+            );
+            for k in 0..m {
+                let a = self.slots[k];
+                let len = self.seg_len_tmp[k];
+                self.segments.push(RowSegment {
+                    ax: a.x_m,
+                    ay: a.y_m,
+                    tx: self.seg_tx_tmp[k],
+                    ty: self.seg_ty_tmp[k],
+                    len,
+                    s0: cum_s,
+                });
+                if compute_median {
+                    seg_lens.push(len);
+                }
+                cum_s += len;
+                self.slot_s.push(cum_s);
+            }
+        }
+
+        #[cfg(not(feature = "simd"))]
         for k in 0..(n - 1) {
             let a = self.slots[k];
             let b = self.slots[k + 1];
@@ -251,7 +310,7 @@ impl RowFrame {
             }
         }
 
-        // Compute per-slot smoothed forward unit tangents (division-free).
+        // Compute per-slot smoothed forward unit tangents.
         self.slot_tx.clear();
         self.slot_ty.clear();
         if is_straight {
@@ -262,6 +321,42 @@ impl RowFrame {
             self.slot_ty.reserve(n);
             self.slot_tx.push(self.segments[0].tx);
             self.slot_ty.push(self.segments[0].ty);
+            #[cfg(feature = "simd")]
+            {
+                let inner = n.saturating_sub(2);
+                if inner > 0 {
+                    self.seg_dx.clear();
+                    self.seg_dy.clear();
+                    self.seg_dx.reserve(inner);
+                    self.seg_dy.reserve(inner);
+                    for k in 1..(n - 1) {
+                        let a = self.segments[k - 1];
+                        let b = self.segments[k];
+                        let sx = a.tx + b.tx;
+                        let sy = a.ty + b.ty;
+                        if sx * sx + sy * sy > 1e-18 {
+                            self.seg_dx.push(sx);
+                            self.seg_dy.push(sy);
+                        } else {
+                            self.seg_dx.push(b.tx);
+                            self.seg_dy.push(b.ty);
+                        }
+                    }
+                    self.seg_len_tmp.resize(inner, 0.0);
+                    self.seg_tx_tmp.resize(inner, 0.0);
+                    self.seg_ty_tmp.resize(inner, 0.0);
+                    crate::simd::normalize_segments_f64(
+                        &self.seg_dx,
+                        &self.seg_dy,
+                        &mut self.seg_len_tmp,
+                        &mut self.seg_tx_tmp,
+                        &mut self.seg_ty_tmp,
+                    );
+                    self.slot_tx.extend_from_slice(&self.seg_tx_tmp[..inner]);
+                    self.slot_ty.extend_from_slice(&self.seg_ty_tmp[..inner]);
+                }
+            }
+            #[cfg(not(feature = "simd"))]
             for k in 1..(n - 1) {
                 let a = self.segments[k - 1];
                 let b = self.segments[k];
@@ -490,6 +585,76 @@ impl RowFrame {
         }
 
         self.project_full_scan(x_m, y_m)
+    }
+
+    /// Validates and batch-projects detections onto this row frame using SIMD affine
+    /// projection on straight/chord-monotonic rows when `simd` is enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_detections_batch(
+        &self,
+        detections: &[TrunkDetection],
+        out: &mut Vec<RowCoord>,
+        #[cfg(feature = "simd")] xs_buf: &mut Vec<f64>,
+        #[cfg(feature = "simd")] ys_buf: &mut Vec<f64>,
+        #[cfg(feature = "simd")] s_buf: &mut Vec<f64>,
+        #[cfg(feature = "simd")] n_buf: &mut Vec<f64>,
+    ) -> Result<(), AlignError> {
+        let m = detections.len();
+        out.clear();
+        out.reserve(m);
+
+        #[cfg(feature = "simd")]
+        if self.is_straight && m >= 4 {
+            xs_buf.clear();
+            ys_buf.clear();
+            xs_buf.reserve(m);
+            ys_buf.reserve(m);
+            for det in detections {
+                if !det.x_m.is_finite()
+                    || !det.y_m.is_finite()
+                    || det.caliper_m.is_infinite()
+                    || !det.confidence.is_finite()
+                {
+                    return Err(AlignError::NonFiniteInput);
+                }
+                xs_buf.push(det.x_m);
+                ys_buf.push(det.y_m);
+            }
+            s_buf.resize(m, 0.0);
+            n_buf.resize(m, 0.0);
+            let b_u = -(self.ax0 * self.tx0 + self.ay0 * self.ty0);
+            let b_n = self.ax0 * self.ty0 - self.ay0 * self.tx0;
+            crate::simd::project_affine_f64_batch(
+                xs_buf,
+                ys_buf,
+                self.tx0,
+                self.ty0,
+                b_u,
+                b_n,
+                s_buf,
+                n_buf,
+            );
+            for i in 0..m {
+                out.push(RowCoord {
+                    along_track_m: s_buf[i],
+                    cross_track_m: n_buf[i],
+                });
+            }
+            return Ok(());
+        }
+
+        let mut hint = 0usize;
+        for det in detections {
+            if !det.x_m.is_finite()
+                || !det.y_m.is_finite()
+                || det.caliper_m.is_infinite()
+                || !det.confidence.is_finite()
+            {
+                return Err(AlignError::NonFiniteInput);
+            }
+            out.push(self.project_unchecked_hinted(det.x_m, det.y_m, &mut hint));
+        }
+        Ok(())
     }
 
     fn project_full_scan(&self, x_m: f64, y_m: f64) -> RowCoord {

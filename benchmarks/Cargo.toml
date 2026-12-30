@@ -14,7 +14,7 @@ name = "sub-rowalign-compare"
 path = "src/main.rs"
 
 [dependencies]
-sub-rowalign-core = { path = "../crates/sub-rowalign-core" }
+sub-rowalign-core = { path = "../crates/sub-rowalign-core", features = ["simd", "std"] }
 kiddo = { version = "6.4", default-features = false }
 pathfinding = "4.18"
 dtw_rs = "0.10"

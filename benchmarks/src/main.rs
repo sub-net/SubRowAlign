@@ -14,9 +14,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sub_rowalign_core::{
-    align_row, align_row_with_scratch, AlignConfig, LocalTrunkObs, MatchStatus, OdomStep,
-    PlantingSlot, Pose2D, PoseStd, RowAlignWorkspace, SeeTreeConfig, SeeTreeFilter,
-    TrunkDetection,
+    active_simd_backend, align_row, align_row_with_scratch, align_rows_parallel, AlignConfig,
+    LocalTrunkObs, MatchStatus, OdomStep, PlantingSlot, Pose2D, PoseStd, RowAlignWorkspace,
+    SeeTreeConfig, SeeTreeFilter, TrunkDetection,
 };
 
 use crate::baselines::{
@@ -81,6 +81,8 @@ struct PfSpeedRow {
 
 #[derive(Clone, Debug, Serialize)]
 struct FullCompareReport {
+    simd_backend: String,
+    parallel_threads: usize,
     rounds: usize,
     accuracy_scenarios: Vec<ScenarioReport>,
     seetree_online: Vec<SeeTreeMethodRow>,
@@ -156,6 +158,10 @@ fn main() {
     let seetree_global_4096p = run_pf_speed_bench(4096, 5, 50, PoseStd { x_m: 15.0, y_m: 5.0, theta_rad: 0.50 });
 
     let report = FullCompareReport {
+        simd_backend: active_simd_backend().to_string(),
+        parallel_threads: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
         rounds,
         accuracy_scenarios: scenarios,
         seetree_online,
@@ -975,6 +981,48 @@ fn run_batch_speed_18892(rounds: usize) -> Vec<BatchSpeedRow> {
         });
     }
 
+    // 1c. SubRowAlign (parallel across all available CPU threads via align_rows_parallel)
+    {
+        let row_refs: Vec<(&[PlantingSlot], &[TrunkDetection])> = dataset
+            .iter()
+            .map(|row| (row.slots.as_slice(), row.detections.as_slice()))
+            .collect();
+        let warmup_res = align_rows_parallel(black_box(&row_refs), black_box(&cfg), 0)
+            .expect("align_rows_parallel");
+        let preds: Vec<(MatchPairs, HashSet<u64>)> = warmup_res
+            .iter()
+            .map(|res| {
+                (
+                    res.assignments
+                        .iter()
+                        .map(|a| (a.detection_id, a.slot_id))
+                        .collect(),
+                    HashSet::new(),
+                )
+            })
+            .collect();
+        let (_, _, f1, _, _, _) = score_method(&dataset, &preds);
+
+        let mut times = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let res = align_rows_parallel(black_box(&row_refs), black_box(&cfg), 0)
+                .expect("align_rows_parallel");
+            let total: usize = res.iter().map(|r| r.assignments.len()).sum();
+            black_box(total);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = times[times.len() / 2];
+        rows_out.push(BatchSpeedRow {
+            method: "SubRowAlign (parallel)".to_string(),
+            median_ms,
+            slots_per_sec: (total_slots as f64) / (median_ms / 1000.0),
+            batch_f1: f1,
+            speedup_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
+        });
+    }
+
     let mut bench_baseline = |label: &str, f: fn(&[PlantingSlot], &[TrunkDetection], f64) -> MatchPairs| {
         let preds: Vec<(MatchPairs, HashSet<u64>)> = dataset
             .iter()
@@ -1189,6 +1237,10 @@ fn run_pf_speed_bench(
 
 fn print_markdown(report: &FullCompareReport) {
     println!("# SubRowAlign Comparative Benchmark Report\n");
+    println!(
+        "- **Active SIMD backend:** `{}` | **Available CPU threads:** `{}`\n",
+        report.simd_backend, report.parallel_threads
+    );
     println!(
         "Published reference context (field benchmarks on separate hardware/datasets):\n\
          - **Tree-SLAM (`arxiv:2507.12093`)**: cascade-graph semantic SLAM reports up to 99.0% recall (leafless pear, 0.18 m mean error), 85.4% recall (leafed pear), and 84.6% recall (leafless apple vs 44.6% baseline).\n\

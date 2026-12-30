@@ -1,5 +1,5 @@
 //! Stage 3 — Gap-penalized monotonic 1-to-1 DP alignment (Needleman-Wunsch / modified DTW)
-//! solved in exact sparse `O(|E| log N)` via Fenwick trees (Binary Indexed Trees),
+//! solved in exact sparse `O(|E| + N)` via lazy monotonic prefix/suffix-max arrays,
 //! with forward-backward exact second-best DP deltas, missing-slot detection, and replant flagging.
 
 use alloc::vec::Vec;
@@ -19,7 +19,7 @@ pub struct DtwOutput {
     pub unmatched_detection_ids: Vec<u64>,
 }
 
-/// Precomputed gated match candidate edge `(det_idx, slot_idx)` with positive/signed net gain.
+/// Precomputed gated match candidate edge `(det_idx, slot_idx)` with signed net gain.
 #[derive(Clone, Copy, Debug)]
 struct MatchEdge {
     det_idx: u32,
@@ -31,7 +31,7 @@ struct MatchEdge {
 
 const NONE_EDGE: u32 = u32::MAX;
 
-/// Reusable scratch buffers for zero-allocation-churn Stage 3 sparse Fenwick DP.
+/// Reusable scratch buffers for zero-allocation-churn Stage 3 `O(|E| + N)` monotonic DP.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DtwScratch {
     edges: Vec<MatchEdge>,
@@ -39,8 +39,10 @@ pub(crate) struct DtwScratch {
     f_gain: Vec<f64>,
     prev_edge: Vec<u32>,
     b_gain: Vec<f64>,
-    bit_vals: Vec<f64>,
-    bit_idxs: Vec<u32>,
+    slot_best_v: Vec<f64>,
+    slot_best_e: Vec<u32>,
+    pref_v: Vec<f64>,
+    pref_e: Vec<u32>,
     slot_top2: Vec<(f64, u32, f64)>,
     chosen_edges: Vec<u32>,
 }
@@ -54,8 +56,10 @@ impl DtwScratch {
             f_gain: Vec::with_capacity(edge_cap),
             prev_edge: Vec::with_capacity(edge_cap),
             b_gain: Vec::with_capacity(edge_cap),
-            bit_vals: Vec::with_capacity(slots_cap + 1),
-            bit_idxs: Vec::with_capacity(slots_cap + 1),
+            slot_best_v: Vec::with_capacity(slots_cap),
+            slot_best_e: Vec::with_capacity(slots_cap),
+            pref_v: Vec::with_capacity(slots_cap),
+            pref_e: Vec::with_capacity(slots_cap),
             slot_top2: Vec::with_capacity(slots_cap),
             chosen_edges: Vec::with_capacity(dets_cap.min(slots_cap)),
         }
@@ -69,57 +73,6 @@ fn slot_skip_cost_flags(flags: u8, cfg: &AlignConfig) -> f64 {
     } else {
         cfg.gap_slot_cost
     }
-}
-
-#[inline(always)]
-fn fenwick_update_with_idx(vals: &mut [f64], idxs: &mut [u32], mut pos: usize, val: f64, edge_idx: u32) {
-    let len = vals.len();
-    while pos < len {
-        if val > vals[pos] {
-            vals[pos] = val;
-            idxs[pos] = edge_idx;
-        }
-        pos += pos & pos.wrapping_neg();
-    }
-}
-
-#[inline(always)]
-fn fenwick_query_with_idx(vals: &[f64], idxs: &[u32], mut pos: usize) -> (f64, u32) {
-    let mut best_v = 0.0_f64;
-    let mut best_i = NONE_EDGE;
-    while pos > 0 {
-        let v = vals[pos];
-        if v > best_v {
-            best_v = v;
-            best_i = idxs[pos];
-        }
-        pos &= pos - 1;
-    }
-    (best_v, best_i)
-}
-
-#[inline(always)]
-fn fenwick_update_val(vals: &mut [f64], mut pos: usize, val: f64) {
-    let len = vals.len();
-    while pos < len {
-        if val > vals[pos] {
-            vals[pos] = val;
-        }
-        pos += pos & pos.wrapping_neg();
-    }
-}
-
-#[inline(always)]
-fn fenwick_query_val(vals: &[f64], mut pos: usize) -> f64 {
-    let mut best_v = 0.0_f64;
-    while pos > 0 {
-        let v = vals[pos];
-        if v > best_v {
-            best_v = v;
-        }
-        pos &= pos - 1;
-    }
-    best_v
 }
 
 /// Runs Stage 3 monotonic 1-to-1 DP alignment over in-corridor detections and ordered slots.
@@ -235,18 +188,24 @@ pub(crate) fn align_sequence_with_scratch(
         };
     }
 
-    // Forward sparse DP: f_gain[e] = max gain of a strictly increasing chain ending at edge e.
+    // Forward sparse O(|E| + N) monotonic prefix-max DP:
+    // f_gain[e] = max gain of a strictly increasing chain ending at edge e.
     sc.f_gain.clear();
     sc.f_gain.resize(num_edges, 0.0);
     sc.prev_edge.clear();
     sc.prev_edge.resize(num_edges, NONE_EDGE);
-    sc.bit_vals.clear();
-    sc.bit_vals.resize(n + 1, 0.0);
-    sc.bit_idxs.clear();
-    sc.bit_idxs.resize(n + 1, NONE_EDGE);
+    sc.slot_best_v.clear();
+    sc.slot_best_v.resize(n, 0.0);
+    sc.slot_best_e.clear();
+    sc.slot_best_e.resize(n, NONE_EDGE);
+    sc.pref_v.clear();
+    sc.pref_v.resize(n, 0.0);
+    sc.pref_e.clear();
+    sc.pref_e.resize(n, NONE_EDGE);
 
     let mut opt_gain = 0.0_f64;
     let mut opt_end = NONE_EDGE;
+    let mut valid_prefix = 0usize;
 
     for i in 0..m {
         let start = sc.det_offsets[i] as usize;
@@ -254,36 +213,55 @@ pub(crate) fn align_sequence_with_scratch(
         if start == end {
             continue;
         }
+        let max_slot = sc.edges[end - 1].slot_idx as usize;
+        if valid_prefix < max_slot {
+            for k in valid_prefix..max_slot {
+                let sv = sc.slot_best_v[k];
+                let pv = sc.pref_v[k];
+                if sv > pv {
+                    sc.pref_v[k + 1] = sv;
+                    sc.pref_e[k + 1] = sc.slot_best_e[k];
+                } else {
+                    sc.pref_v[k + 1] = pv;
+                    sc.pref_e[k + 1] = sc.pref_e[k];
+                }
+            }
+            valid_prefix = max_slot;
+        }
         for e in start..end {
             let edge = sc.edges[e];
-            let (best_prev, prev_idx) =
-                fenwick_query_with_idx(&sc.bit_vals, &sc.bit_idxs, edge.slot_idx as usize);
-            let fg = best_prev + edge.gain;
+            let sj = edge.slot_idx as usize;
+            let fg = sc.pref_v[sj] + edge.gain;
             sc.f_gain[e] = fg;
-            sc.prev_edge[e] = prev_idx;
+            sc.prev_edge[e] = sc.pref_e[sj];
             if fg > opt_gain {
                 opt_gain = fg;
                 opt_end = e as u32;
             }
         }
+        let mut min_dirty = usize::MAX;
         for e in start..end {
             let fg = sc.f_gain[e];
-            if fg > 0.0 {
-                fenwick_update_with_idx(
-                    &mut sc.bit_vals,
-                    &mut sc.bit_idxs,
-                    sc.edges[e].slot_idx as usize + 1,
-                    fg,
-                    e as u32,
-                );
+            let sj = sc.edges[e].slot_idx as usize;
+            if fg > sc.slot_best_v[sj] {
+                sc.slot_best_v[sj] = fg;
+                sc.slot_best_e[sj] = e as u32;
+                if sj < min_dirty {
+                    min_dirty = sj;
+                }
             }
+        }
+        if min_dirty < valid_prefix {
+            valid_prefix = min_dirty;
         }
     }
 
-    // Backward sparse DP: reuse `bit_vals` (value-only, no index array needed).
+    // Backward sparse O(|E| + N) monotonic suffix-max DP (reuses `slot_best_v` and `pref_v`).
     sc.b_gain.clear();
     sc.b_gain.resize(num_edges, 0.0);
-    sc.bit_vals.fill(0.0);
+    sc.slot_best_v.fill(0.0);
+    sc.pref_v.fill(0.0);
+    let mut valid_suffix = n - 1;
 
     for i in (0..m).rev() {
         let start = sc.det_offsets[i] as usize;
@@ -291,18 +269,33 @@ pub(crate) fn align_sequence_with_scratch(
         if start == end {
             continue;
         }
-        for e in start..end {
-            let edge = sc.edges[e];
-            let rev_query = n - 1 - edge.slot_idx as usize;
-            let best_next = fenwick_query_val(&sc.bit_vals, rev_query);
-            sc.b_gain[e] = edge.gain + best_next;
+        let min_slot = sc.edges[start].slot_idx as usize;
+        while valid_suffix > min_slot {
+            let k = valid_suffix - 1;
+            let sv = sc.slot_best_v[k + 1];
+            let nv = sc.pref_v[k + 1];
+            sc.pref_v[k] = if sv > nv { sv } else { nv };
+            valid_suffix = k;
         }
         for e in start..end {
+            let edge = sc.edges[e];
+            sc.b_gain[e] = edge.gain + sc.pref_v[edge.slot_idx as usize];
+        }
+        let mut max_dirty = 0usize;
+        let mut any_dirty = false;
+        for e in start..end {
             let bg = sc.b_gain[e];
-            if bg > 0.0 {
-                let rev_pos = n - sc.edges[e].slot_idx as usize;
-                fenwick_update_val(&mut sc.bit_vals, rev_pos, bg);
+            let sj = sc.edges[e].slot_idx as usize;
+            if bg > sc.slot_best_v[sj] {
+                sc.slot_best_v[sj] = bg;
+                if !any_dirty || sj > max_dirty {
+                    max_dirty = sj;
+                    any_dirty = true;
+                }
             }
+        }
+        if any_dirty && max_dirty > valid_suffix {
+            valid_suffix = max_dirty;
         }
     }
 

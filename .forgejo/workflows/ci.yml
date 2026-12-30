@@ -20,28 +20,35 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          cargo check --locked -p sub-rowalign-core
+          cargo check --locked -p sub-rowalign-core --no-default-features
+          cargo check --locked -p sub-rowalign-core --features simd
+          cargo check --locked -p sub-rowalign-core --features simd,std
           cargo check --locked -p sub-rowalign-cli
           cargo check --locked -p sub-rowalign-ffi
           cargo check --locked -p sub-rowalign-wasm
           targets="$(rustup target list --installed 2>/dev/null || true)"
           if printf '%s\n' "${targets}" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
-            cargo check --locked -p sub-rowalign-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-rowalign-core --no-default-features --target wasm32-unknown-unknown
+            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-rowalign-core --features simd --target wasm32-unknown-unknown
             cargo check --locked -p sub-rowalign-wasm --target wasm32-unknown-unknown
           fi
           if printf '%s\n' "${targets}" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
-            cargo check --locked -p sub-rowalign-core --target x86_64-unknown-none
+            cargo check --locked -p sub-rowalign-core --no-default-features --target x86_64-unknown-none
           fi
       - name: cargo clippy --locked
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked -p sub-rowalign-core --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p sub-rowalign-core --features simd,std --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path benchmarks/Cargo.toml --all-targets -- -D warnings
       - name: cargo test --locked --workspace
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked -p sub-rowalign-core --no-default-features --no-fail-fast
+          cargo test --locked -p sub-rowalign-core --features simd,std --no-fail-fast
           cargo test --locked --workspace --no-fail-fast
           cargo test --locked --manifest-path benchmarks/Cargo.toml --no-fail-fast
       - name: CLI and C99 FFI smoke

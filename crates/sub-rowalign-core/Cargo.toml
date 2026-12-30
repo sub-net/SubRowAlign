@@ -18,6 +18,8 @@ crate-type = ["lib"]
 [features]
 default = []
 serde = ["dep:serde"]
+std = []
+simd = []
 
 [dependencies]
 libm = "0.2"

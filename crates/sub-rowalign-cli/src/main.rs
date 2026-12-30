@@ -539,6 +539,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     if as_json {
         write_json(None, &report)?;
     } else {
+        println!("simd_backend={}", report.simd_backend);
         println!(
             "batch_registration: slots={} rows={} p50={:.2} ms p95={:.2} ms min={:.2} ms max={:.2} ms ({:.0} slots/s, gate < {:.1} ms) [{}]",
             report.batch_total_slots,
@@ -562,6 +563,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             report.batch_workspace_slots_per_sec,
         );
         println!(
+            "batch_parallel: slots={} rows={} threads={} p50={:.2} ms p95={:.2} ms min={:.2} ms max={:.2} ms ({:.0} slots/s)",
+            report.batch_total_slots,
+            report.batch_rows,
+            report.batch_parallel_threads,
+            report.batch_parallel_stats.p50_ms,
+            report.batch_parallel_stats.p95_ms,
+            report.batch_parallel_stats.min_ms,
+            report.batch_parallel_stats.max_ms,
+            report.batch_parallel_slots_per_sec,
+        );
+        println!(
             "seetree_filter: particles={} trunks={} steps={} mean={:.4} ms/step p50={:.4} ms p95={:.4} ms min={:.4} ms max={:.4} ms ({:.0} steps/s, gate < {:.2} ms/step) [{}]",
             report.seetree_particles,
             report.seetree_visible_trunks,
@@ -574,6 +586,18 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             report.seetree_steps_per_sec,
             report.seetree_gate_ms,
             if report.seetree_passed { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "seetree_filter_4096: particles={} trunks={} steps={} mean={:.4} ms/step p50={:.4} ms p95={:.4} ms min={:.4} ms max={:.4} ms ({:.0} steps/s)",
+            report.seetree_4096_particles,
+            report.seetree_visible_trunks,
+            report.seetree_4096_steps,
+            report.seetree_4096_mean_step_ms,
+            report.seetree_4096_step_stats.p50_ms,
+            report.seetree_4096_step_stats.p95_ms,
+            report.seetree_4096_step_stats.min_ms,
+            report.seetree_4096_step_stats.max_ms,
+            report.seetree_4096_steps_per_sec,
         );
     }
 

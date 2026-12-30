@@ -3,6 +3,7 @@
 //! Designed to avoid slow software `libm` calls on hot loops while preserving `#![forbid(unsafe_code)]`
 //! and clean auto-vectorization on x86_64 (SSE2/AVX2), AArch64 (NEON), and WASM SIMD128.
 
+use core::f32::consts::{FRAC_2_PI as FRAC_2_PI_F32, LOG2_E as LOG2_E_F32, PI as PI_F32, TAU as TAU_F32};
 use core::f64::consts::{FRAC_2_PI, FRAC_PI_2, LN_2, LOG2_E};
 
 /// Exact branchless `|x|` for `f64`.
@@ -100,26 +101,6 @@ pub(crate) fn fast_sincos_f64(x: f64) -> (f64, f64) {
     (sin_val, cos_val)
 }
 
-/// Fast `(sin(h), cos(h))` for small half-step angles `|h| <= 0.35` (< 1e-12 err), falling back
-/// to `fast_sincos_f64` for large turns.
-#[inline(always)]
-pub(crate) fn fast_sincos_small_f64(h: f64) -> (f64, f64) {
-    if abs_f64(h) <= 0.35 {
-        let h2 = h * h;
-        let s = h
-            * (1.0
-                + h2 * (-1.666_666_666_666_666_6e-1
-                    + h2 * (8.333_333_333_333_333e-3 - h2 * 1.984_126_984_126_984e-4)));
-        let c = 1.0
-            + h2 * (-0.5
-                + h2 * (4.166_666_666_666_666_4e-2
-                    + h2 * (-1.388_888_888_888_889e-3 + h2 * 2.480_158_730_158_73e-5)));
-        (s, c)
-    } else {
-        fast_sincos_f64(h)
-    }
-}
-
 /// Branchless fast `exp(x)` for non-positive inputs `x <= 0.0` (e.g. log-likelihood softmax).
 ///
 /// Returns `0.0` for `x < -50.0` and achieves `< 1e-10` relative accuracy on `[-50.0, 0.0]`.
@@ -143,6 +124,74 @@ pub(crate) fn fast_exp_neg_f64(x: f64) -> f64 {
     } else {
         p * pow2
     }
+}
+
+/// Wraps an `f32` angle into `(-PI, PI]` with fast Cody-Waite range reduction.
+#[inline(always)]
+pub(crate) fn wrap_angle_f32(x: f32) -> f32 {
+    const INV_TAU: f32 = 1.0 / TAU_F32;
+    const TAU_HI: f32 = 6.283_142_f32; // 0x40c90f80 exact * 4
+    const TAU_LO: f32 = 4.321_709_3e-5_f32;
+    let qf = x * INV_TAU;
+    let q = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    let q_f = q as f32;
+    let mut r = (x - q_f * TAU_HI) - q_f * TAU_LO;
+    if r > PI_F32 {
+        r -= TAU_F32;
+    } else if r <= -PI_F32 {
+        r += TAU_F32;
+    }
+    r
+}
+
+/// Branchless simultaneous `(sin(x), cos(x))` in `f32` (< 1e-6 rad error for `|x| <= 1e4`).
+#[inline(always)]
+pub(crate) fn fast_sincos_f32(x: f32) -> (f32, f32) {
+    // 3-part Cody-Waite split of PI/2 in f32.
+    const PI_2_1: f32 = 1.570_785_5_f32;
+    const PI_2_2: f32 = 1.080_427_3e-5_f32;
+    const PI_2_3: f32 = 6.077_100_5e-11_f32;
+
+    let qf = x * FRAC_2_PI_F32;
+    let q = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    let q_f = q as f32;
+    let r = ((x - q_f * PI_2_1) - q_f * PI_2_2) - q_f * PI_2_3;
+    let r2 = r * r;
+
+    let s = r + r * r2 * (-1.666_665_7e-1_f32 + r2 * (8.333_025_5e-3_f32 - r2 * 1.951_529_6e-4_f32));
+    let c = 1.0_f32
+        + r2 * (-0.5_f32
+            + r2 * (4.166_664_6e-2_f32
+                + r2 * (-1.388_731_6e-3_f32 + r2 * 2.443_315_7e-5_f32)));
+
+    let swap = (q & 1) != 0;
+    let s0 = if swap { c } else { s };
+    let c0 = if swap { s } else { c };
+    let sin_val = if (q & 2) != 0 { -s0 } else { s0 };
+    let cos_val = if ((q + 1) & 2) != 0 { -c0 } else { c0 };
+    (sin_val, cos_val)
+}
+
+/// Branchless fast `exp(x)` in `f32` for non-positive inputs `x <= 0.0` (< 1e-6 rel error).
+#[inline(always)]
+pub(crate) fn fast_exp_neg_f32(x: f32) -> f32 {
+    const LN2_HI: f32 = 0.693_145_75_f32;
+    const LN2_LO: f32 = 1.428_606_8e-6_f32;
+    if x < -45.0 {
+        return 0.0;
+    }
+    let kf = x * LOG2_E_F32;
+    let k = (kf + if kf >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    let k_f = k as f32;
+    let r = (x - k_f * LN2_HI) - k_f * LN2_LO;
+    let p = 1.0_f32
+        + r * (1.0_f32
+            + r * (0.5_f32
+                + r * (1.666_666_7e-1_f32
+                    + r * (4.166_666_8e-2_f32
+                        + r * (8.333_334e-3_f32 + r * 1.388_888_9e-3_f32)))));
+    let pow2 = f32::from_bits(((k + 127) as u32) << 23);
+    p * pow2
 }
 
 /// 128-layer Marsaglia-Tsang Ziggurat constants for exact `N(0, 1)` Gaussian sampling.

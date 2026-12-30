@@ -16,4 +16,4 @@ name = "sub_rowalign"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-sub-rowalign-core = { path = "../sub-rowalign-core" }
+sub-rowalign-core = { path = "../sub-rowalign-core", features = ["simd", "std"] }

@@ -4,25 +4,25 @@
 //! coordinate frame against a surveyed planting-slot catalog using swappable odometry steps
 //! and robot-frame trunk observations (`+x` forward, `+y` left) with optional caliper widths.
 //!
-//! Performance architecture (safe `#![no_std]` + `#![forbid(unsafe_code)]`):
-//! - Pre-dilated 1-cell dense spatial grid: each cell directly stores the contiguous slice of
-//!   all 16-byte `f32` `GridSlot`s within `max_obs_dist_m` of its AABB (sorted by distance to cell
-//!   center), turning every `(particle, obs)` lookup into ONE direct array index with zero `3x3`
-//!   cell loops, zero `libm::floor` calls, and 100% mathematical equivalence (`GridStorage::Hashed`
-//!   fallback for huge/sparse maps).
-//! - Structure-of-Arrays (SoA) particle layout with 8-wide `predict` (1-trig half-step angle
-//!   addition + 128-layer Ziggurat normals), 4-wide `evaluate_tempered_weights` (`fast_exp_neg_f64`
-//!   + direct `log_w`), and 4-wide `compute_estimate_soa` (zero trig calls).
-//! - Hoisted caliper vs pos-only cell evaluators with zero-`sqrt` quadratic Huber core.
+//! Performance architecture:
+//! - Pre-dilated 1-cell dense spatial grid with 8-wide padded Structure-of-Arrays (SoA) blocks
+//!   (`GridCellBlock8`): each cell stores its candidate slots in contiguous `[f32; 8]` / `[u32; 8]`
+//!   blocks padded with `PAD_COORD_F32` so unused lanes never win `min`, enabling single-pass
+//!   8-wide AVX2+FMA or 4-wide SSE4.1/NEON/WASM128 cell scoring with zero `3x3` cell loops
+//!   (`GridStorage::Hashed` fallback for huge/sparse maps).
+//! - SoA particle layout with vectorized `predict` (polynomial `sincos_f32` + 128-layer Ziggurat
+//!   normals), vectorized `evaluate_tempered_weights` (`fast_exp_neg_f32`), and vectorized
+//!   weighted moment estimation.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::{PI, TAU};
 
 use crate::math::{
-    abs_f32, abs_f64, fast_exp_neg_f64, fast_floor_f32, fast_sincos_f64, fast_sincos_small_f64,
-    fast_sqrt_f32, fast_sqrt_f64, FastRng,
+    abs_f32, abs_f64, fast_floor_f32, fast_sincos_f64, fast_sqrt_f64, FastRng,
 };
+#[cfg(not(feature = "simd"))]
+use crate::math::{fast_exp_neg_f32, fast_sincos_f32, fast_sqrt_f32, wrap_angle_f32};
 use crate::types::{
     AlignError, LocalTrunkObs, OdomStep, Particle, PlantingSlot, Pose2D, PoseEstimate, PoseStd,
     SeeTreeConfig,
@@ -34,17 +34,47 @@ const MAX_DILATED_GRID_CELLS: u64 = 65_536;
 const MAX_DILATED_INPUT_SLOTS: usize = 20_000;
 
 /// Huber transition threshold in standard deviations for trunk position and caliper residuals.
-const HUBER_DELTA_F32: f32 = 2.5;
-const HALF_HUBER_DELTA_F32: f32 = 0.5 * HUBER_DELTA_F32;
-const NO_ROW: u32 = u32::MAX;
+pub(crate) const HUBER_DELTA_F32: f32 = 2.5;
+pub(crate) const HALF_HUBER_DELTA_F32: f32 = 0.5 * HUBER_DELTA_F32;
+pub(crate) const NO_ROW: u32 = u32::MAX;
+/// Sentinel coordinate for unused lanes in padded 8-wide SoA grid blocks.
+/// Finite and far outside any valid query window (`d2 ≈ 2e30 < f32::MAX`), never winning `min`.
+pub(crate) const PAD_COORD_F32: f32 = -1.0e15_f32;
 
-/// Compact 16-byte cache-friendly catalog planting slot in local `f32` coordinates relative
-/// to `(origin_x, origin_y)` (4 slots per 64-byte L1 cache line).
+/// 8-wide padded SoA cell block (128 bytes = 2 cache lines) for single-pass SIMD cell scoring.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GridCellBlock8 {
+    pub(crate) xs: [f32; 8],
+    pub(crate) ys: [f32; 8],
+    pub(crate) cals: [f32; 8],
+    pub(crate) row_ids: [u32; 8],
+}
+
+impl Default for GridCellBlock8 {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            xs: [PAD_COORD_F32; 8],
+            ys: [PAD_COORD_F32; 8],
+            cals: [0.0; 8],
+            row_ids: [NO_ROW; 8],
+        }
+    }
+}
+
+/// Compact cell header pointing into `SpatialGrid::blocks`.
 #[derive(Clone, Copy, Debug, Default)]
-struct GridSlot {
+pub(crate) struct CellSpan {
+    pub(crate) block_start: u32,
+    pub(crate) slot_count: u32,
+}
+
+/// Intermediate compact slot used while building `SpatialGrid`.
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildSlot {
     x_rel: f32,
     y_rel: f32,
-    /// `<= 0.0` if prior caliper is unavailable.
     prior_caliper_m: f32,
     row_id: u32,
 }
@@ -52,18 +82,18 @@ struct GridSlot {
 #[derive(Clone, Copy, Debug, Default)]
 struct HashBucket {
     key: u64,
-    start: u32,
-    end: u32,
+    block_start: u32,
+    slot_count: u32,
 }
 
 #[derive(Clone, Debug)]
 enum GridStorage {
-    /// Pre-dilated 1-cell dense grid: cell `(cx, cy)` directly contains every `GridSlot` whose
-    /// Euclidean distance to the cell AABB is `<= max_obs_dist_m`.
+    /// Pre-dilated 1-cell dense grid: cell `(cx, cy)` directly contains every slot whose
+    /// Euclidean distance to the cell AABB is `<= max_obs_dist_m`, packed into `GridCellBlock8`.
     DilatedDense {
         nx: u32,
         ny: u32,
-        offsets: Vec<u32>,
+        cells: Vec<CellSpan>,
     },
     /// Open-addressed 2D spatial hash fallback for very large or sparse maps.
     Hashed {
@@ -72,13 +102,13 @@ enum GridStorage {
     },
 }
 
-/// O(1) 2D spatial grid built from catalog `PlantingSlot`s in local `f32` coordinates.
+/// O(1) 2D spatial grid built from catalog `PlantingSlot`s in padded 8-wide SoA `f32` blocks.
 #[derive(Clone, Debug)]
 struct SpatialGrid {
     origin_x: f64,
     origin_y: f64,
     inv_cell_m: f32,
-    slots: Vec<GridSlot>,
+    blocks: Vec<GridCellBlock8>,
     storage: GridStorage,
 }
 
@@ -95,16 +125,37 @@ fn hash_cell_key(key: u64) -> usize {
     (z ^ (z >> 31)) as usize
 }
 
+/// Packs a slice of `BuildSlot`s into contiguous padded 8-wide SoA blocks.
+fn pack_slots_into_blocks(src: &[BuildSlot], out: &mut Vec<GridCellBlock8>) -> (u32, u32) {
+    let block_start = out.len() as u32;
+    let slot_count = src.len() as u32;
+    let mut i = 0usize;
+    while i < src.len() {
+        let mut blk = GridCellBlock8::default();
+        let take = (src.len() - i).min(8);
+        for k in 0..take {
+            let s = src[i + k];
+            blk.xs[k] = s.x_rel;
+            blk.ys[k] = s.y_rel;
+            blk.cals[k] = s.prior_caliper_m;
+            blk.row_ids[k] = s.row_id;
+        }
+        out.push(blk);
+        i += take;
+    }
+    (block_start, slot_count)
+}
+
 /// Precomputed constants for branch-lean `f32` observation likelihood evaluation.
 #[derive(Clone, Copy, Debug)]
-struct MatchParams {
-    max_dist_m: f32,
-    max_dist_sq: f32,
-    inv_sigma_pos: f32,
-    inv_sigma_pos2: f32,
-    huber_pos_sq: f32,
-    inv_sigma_width: f32,
-    outlier_nll_floor: f32,
+pub(crate) struct MatchParams {
+    pub(crate) max_dist_m: f32,
+    pub(crate) max_dist_sq: f32,
+    pub(crate) inv_sigma_pos: f32,
+    pub(crate) inv_sigma_pos2: f32,
+    pub(crate) huber_pos_sq: f32,
+    pub(crate) inv_sigma_width: f32,
+    pub(crate) outlier_nll_floor: f32,
 }
 
 impl MatchParams {
@@ -127,6 +178,7 @@ impl MatchParams {
 }
 
 /// Huberized negative log-likelihood for scalar residual `r` in `f32`.
+#[cfg(not(feature = "simd"))]
 #[inline(always)]
 fn huber_nll_f32(r: f32) -> f32 {
     let ar = abs_f32(r);
@@ -137,10 +189,12 @@ fn huber_nll_f32(r: f32) -> f32 {
     }
 }
 
-/// Evaluates a contiguous dilated cell slice with caliper likelihood (hoisted branch).
+/// Scalar evaluator for a cell's `GridCellBlock8` slice with caliper likelihood.
+#[cfg(not(feature = "simd"))]
 #[inline(always)]
-fn eval_cell_caliper(
-    cell_slots: &[GridSlot],
+fn eval_blocks_caliper_scalar(
+    blocks: &[GridCellBlock8],
+    slot_count: usize,
     wx: f32,
     wy: f32,
     obs_caliper: f32,
@@ -156,42 +210,50 @@ fn eval_cell_caliper(
     let mut best_nll = best.0;
     let mut best_row = best.1;
     let mut best_d2 = best.2;
+    let mut rem = slot_count;
 
-    for slot in cell_slots {
-        let dx = wx - slot.x_rel;
-        let dy = wy - slot.y_rel;
-        let d2 = dx * dx + dy * dy;
-        if d2 > max_d2 {
-            continue;
-        }
-        let nll_pos = if d2 <= huber_sq {
-            0.5 * d2 * inv_sp2
-        } else {
-            HUBER_DELTA_F32 * (fast_sqrt_f32(d2) * inv_sp - HALF_HUBER_DELTA_F32)
-        };
-        if nll_pos >= best_nll {
-            continue;
-        }
-        let nll_w = if slot.prior_caliper_m > 0.0 {
-            huber_nll_f32((obs_caliper - slot.prior_caliper_m) * inv_sw)
-        } else {
-            0.5
-        };
-        let nll = nll_pos + nll_w;
-        if nll < best_nll {
-            best_nll = nll;
-            best_row = slot.row_id;
-            best_d2 = d2;
+    for blk in blocks {
+        let lanes = rem.min(8);
+        rem -= lanes;
+        for k in 0..lanes {
+            let dx = wx - blk.xs[k];
+            let dy = wy - blk.ys[k];
+            let d2 = dx * dx + dy * dy;
+            if d2 > max_d2 {
+                continue;
+            }
+            let nll_pos = if d2 <= huber_sq {
+                0.5 * d2 * inv_sp2
+            } else {
+                HUBER_DELTA_F32 * (fast_sqrt_f32(d2) * inv_sp - HALF_HUBER_DELTA_F32)
+            };
+            if nll_pos >= best_nll {
+                continue;
+            }
+            let cal = blk.cals[k];
+            let nll_w = if cal > 0.0 {
+                huber_nll_f32((obs_caliper - cal) * inv_sw)
+            } else {
+                0.5
+            };
+            let nll = nll_pos + nll_w;
+            if nll < best_nll {
+                best_nll = nll;
+                best_row = blk.row_ids[k];
+                best_d2 = d2;
+            }
         }
     }
 
     *best = (best_nll, best_row, best_d2);
 }
 
-/// Evaluates a contiguous dilated cell slice without caliper (position-only, minimal branches).
+/// Scalar evaluator for a cell's `GridCellBlock8` slice without caliper (position-only).
+#[cfg(not(feature = "simd"))]
 #[inline(always)]
-fn eval_cell_pos_only(
-    cell_slots: &[GridSlot],
+fn eval_blocks_pos_only_scalar(
+    blocks: &[GridCellBlock8],
+    slot_count: usize,
     wx: f32,
     wy: f32,
     mp: &MatchParams,
@@ -199,14 +261,19 @@ fn eval_cell_pos_only(
 ) {
     let mut best_local_d2 = best.2;
     let mut found_row = best.1;
+    let mut rem = slot_count;
 
-    for slot in cell_slots {
-        let dx = wx - slot.x_rel;
-        let dy = wy - slot.y_rel;
-        let d2 = dx * dx + dy * dy;
-        if d2 < best_local_d2 {
-            best_local_d2 = d2;
-            found_row = slot.row_id;
+    for blk in blocks {
+        let lanes = rem.min(8);
+        rem -= lanes;
+        for k in 0..lanes {
+            let dx = wx - blk.xs[k];
+            let dy = wy - blk.ys[k];
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_local_d2 {
+                best_local_d2 = d2;
+                found_row = blk.row_ids[k];
+            }
         }
     }
 
@@ -284,7 +351,7 @@ impl SpatialGrid {
                 if has_occupied && s.is_expected_empty() {
                     continue;
                 }
-                local_slots.push(GridSlot {
+                local_slots.push(BuildSlot {
                     x_rel: (s.x_m - origin_x_dil) as f32,
                     y_rel: (s.y_m - origin_y_dil) as f32,
                     prior_caliper_m: if s.has_valid_caliper() {
@@ -337,15 +404,17 @@ impl SpatialGrid {
 
             let mut offsets = vec![0u32; cell_count + 1];
             let mut running = 0u32;
+            let mut total_blocks = 0usize;
             for i in 0..cell_count {
                 offsets[i] = running;
                 running += counts[i];
+                total_blocks += (counts[i] as usize).div_ceil(8);
             }
             offsets[cell_count] = running;
 
             // Pass 2: fill contiguous dilated cell slices.
             let mut cursor = offsets[..cell_count].to_vec();
-            let mut slots = vec![GridSlot::default(); running as usize];
+            let mut flat_slots = vec![BuildSlot::default(); running as usize];
             for gs in &local_slots {
                 let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
                 let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
@@ -379,15 +448,16 @@ impl SpatialGrid {
                         if dx * dx + dy2 <= r2_pad {
                             let idx = row_base + cx as usize;
                             let dst = cursor[idx] as usize;
-                            slots[dst] = *gs;
+                            flat_slots[dst] = *gs;
                             cursor[idx] += 1;
                         }
                     }
                 }
             }
 
-            // Sort each non-trivial cell's slice by squared distance to cell center so the most
-            // likely match is checked first (maximizes early `nll_pos >= best_nll` pruning).
+            // Sort each cell by squared distance to cell center and pack into 8-wide SoA blocks.
+            let mut blocks = Vec::with_capacity(total_blocks);
+            let mut cells = vec![CellSpan::default(); cell_count];
             for cy in 0..ny {
                 let cy_mid = (cy as f32 + 0.5) * cell_f32;
                 let row_base = (cy as usize) * (nx as usize);
@@ -395,15 +465,23 @@ impl SpatialGrid {
                     let idx = row_base + cx as usize;
                     let start = offsets[idx] as usize;
                     let end = offsets[idx + 1] as usize;
-                    if end - start > 1 {
-                        let cx_mid = (cx as f32 + 0.5) * cell_f32;
-                        slots[start..end].sort_unstable_by(|a, b| {
-                            let da = (a.x_rel - cx_mid) * (a.x_rel - cx_mid)
-                                + (a.y_rel - cy_mid) * (a.y_rel - cy_mid);
-                            let db = (b.x_rel - cx_mid) * (b.x_rel - cx_mid)
-                                + (b.y_rel - cy_mid) * (b.y_rel - cy_mid);
-                            da.total_cmp(&db)
-                        });
+                    if start < end {
+                        if end - start > 1 {
+                            let cx_mid = (cx as f32 + 0.5) * cell_f32;
+                            flat_slots[start..end].sort_unstable_by(|a, b| {
+                                let da = (a.x_rel - cx_mid) * (a.x_rel - cx_mid)
+                                    + (a.y_rel - cy_mid) * (a.y_rel - cy_mid);
+                                let db = (b.x_rel - cx_mid) * (b.x_rel - cx_mid)
+                                    + (b.y_rel - cy_mid) * (b.y_rel - cy_mid);
+                                da.total_cmp(&db)
+                            });
+                        }
+                        let (block_start, slot_count) =
+                            pack_slots_into_blocks(&flat_slots[start..end], &mut blocks);
+                        cells[idx] = CellSpan {
+                            block_start,
+                            slot_count,
+                        };
                     }
                 }
             }
@@ -412,8 +490,8 @@ impl SpatialGrid {
                 origin_x: origin_x_dil,
                 origin_y: origin_y_dil,
                 inv_cell_m: inv_cell_f32,
-                slots,
-                storage: GridStorage::DilatedDense { nx, ny, offsets },
+                blocks,
+                storage: GridStorage::DilatedDense { nx, ny, cells },
             };
         }
 
@@ -424,7 +502,7 @@ impl SpatialGrid {
         let origin_x = min_x;
         let origin_y = min_y;
 
-        let mut tagged: Vec<(i32, i32, GridSlot)> = Vec::with_capacity(occ_count);
+        let mut tagged: Vec<(i32, i32, BuildSlot)> = Vec::with_capacity(occ_count);
         for s in input_slots {
             if has_occupied && s.is_expected_empty() {
                 continue;
@@ -436,7 +514,7 @@ impl SpatialGrid {
             tagged.push((
                 cx,
                 cy,
-                GridSlot {
+                BuildSlot {
                     x_rel: xr as f32,
                     y_rel: yr as f32,
                     prior_caliper_m: if s.has_valid_caliper() {
@@ -450,46 +528,51 @@ impl SpatialGrid {
         }
 
         tagged.sort_unstable_by_key(|&(cx, cy, _)| pack_cell_key(cx, cy));
-        let mut slots = Vec::with_capacity(tagged.len());
+        let mut blocks = Vec::with_capacity(tagged.len().div_ceil(4));
         let mut runs: Vec<(u64, u32, u32)> = Vec::new();
+        let mut cell_tmp: Vec<BuildSlot> = Vec::new();
         let mut i = 0usize;
         while i < tagged.len() {
             let key = pack_cell_key(tagged[i].0, tagged[i].1);
-            let start = i as u32;
+            cell_tmp.clear();
             while i < tagged.len() && pack_cell_key(tagged[i].0, tagged[i].1) == key {
-                slots.push(tagged[i].2);
+                cell_tmp.push(tagged[i].2);
                 i += 1;
             }
-            runs.push((key, start, i as u32));
+            let (block_start, slot_count) = pack_slots_into_blocks(&cell_tmp, &mut blocks);
+            runs.push((key, block_start, slot_count));
         }
 
         let cap = (runs.len().saturating_mul(2)).next_power_of_two().max(16);
         let mask = cap - 1;
         let mut buckets = vec![HashBucket::default(); cap];
-        for (key, start, end) in runs {
+        for (key, block_start, slot_count) in runs {
             let mut pos = hash_cell_key(key) & mask;
-            while buckets[pos].end != 0 {
+            while buckets[pos].slot_count != 0 {
                 pos = (pos + 1) & mask;
             }
-            buckets[pos] = HashBucket { key, start, end };
+            buckets[pos] = HashBucket {
+                key,
+                block_start,
+                slot_count,
+            };
         }
 
         Self {
             origin_x,
             origin_y,
             inv_cell_m: inv_cell_f32,
-            slots,
+            blocks,
             storage: GridStorage::Hashed { mask, buckets },
         }
     }
 
-    /// Finds the best matching slot within `mp.max_dist_m` minimizing joint position + caliper NLL.
-    ///
-    /// On the pre-dilated dense grid, this performs ONE direct cell lookup with zero `floor`
-    /// calls and zero neighbor-cell loops.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn best_match_f32(
+    fn best_match_hashed_f32(
         &self,
+        mask: usize,
+        buckets: &[HashBucket],
         wx: f32,
         wy: f32,
         obs_caliper: f32,
@@ -497,58 +580,62 @@ impl SpatialGrid {
         mp: &MatchParams,
     ) -> (f32, u32, f32) {
         let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+        let min_cx = fast_floor_f32((wx - mp.max_dist_m) * self.inv_cell_m);
+        let max_cx = fast_floor_f32((wx + mp.max_dist_m) * self.inv_cell_m);
+        let min_cy = fast_floor_f32((wy - mp.max_dist_m) * self.inv_cell_m);
+        let max_cy = fast_floor_f32((wy + mp.max_dist_m) * self.inv_cell_m);
 
-        match &self.storage {
-            GridStorage::DilatedDense { nx, ny, offsets } => {
-                if wx >= 0.0 && wy >= 0.0 {
-                    let cx = (wx * self.inv_cell_m) as u32;
-                    let cy = (wy * self.inv_cell_m) as u32;
-                    if cx < *nx && cy < *ny {
-                        let idx = (cy as usize) * (*nx as usize) + (cx as usize);
-                        let start = offsets[idx] as usize;
-                        let end = offsets[idx + 1] as usize;
-                        if start < end {
-                            let slice = &self.slots[start..end];
-                            if has_obs_caliper {
-                                eval_cell_caliper(slice, wx, wy, obs_caliper, mp, &mut best);
-                            } else {
-                                eval_cell_pos_only(slice, wx, wy, mp, &mut best);
-                            }
-                        }
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                let key = pack_cell_key(cx, cy);
+                let mut pos = hash_cell_key(key) & mask;
+                loop {
+                    let b = buckets[pos];
+                    if b.slot_count == 0 {
+                        break;
                     }
-                }
-            }
-            GridStorage::Hashed { mask, buckets } => {
-                let min_cx = fast_floor_f32((wx - mp.max_dist_m) * self.inv_cell_m);
-                let max_cx = fast_floor_f32((wx + mp.max_dist_m) * self.inv_cell_m);
-                let min_cy = fast_floor_f32((wy - mp.max_dist_m) * self.inv_cell_m);
-                let max_cy = fast_floor_f32((wy + mp.max_dist_m) * self.inv_cell_m);
-
-                for cy in min_cy..=max_cy {
-                    for cx in min_cx..=max_cx {
-                        let key = pack_cell_key(cx, cy);
-                        let mut pos = hash_cell_key(key) & *mask;
-                        loop {
-                            let b = buckets[pos];
-                            if b.end == 0 {
-                                break;
-                            }
-                            if b.key == key {
-                                let slice = &self.slots[b.start as usize..b.end as usize];
-                                if has_obs_caliper {
-                                    eval_cell_caliper(slice, wx, wy, obs_caliper, mp, &mut best);
-                                } else {
-                                    eval_cell_pos_only(slice, wx, wy, mp, &mut best);
-                                }
-                                break;
-                            }
-                            pos = (pos + 1) & *mask;
+                    if b.key == key {
+                        let b_start = b.block_start as usize;
+                        let b_count = (b.slot_count as usize).div_ceil(8);
+                        let slice = &self.blocks[b_start..b_start + b_count];
+                        #[cfg(feature = "simd")]
+                        crate::simd::eval_blocks_single_obs(
+                            slice,
+                            b.slot_count as usize,
+                            wx,
+                            wy,
+                            obs_caliper,
+                            has_obs_caliper,
+                            mp,
+                            &mut best,
+                        );
+                        #[cfg(not(feature = "simd"))]
+                        if has_obs_caliper {
+                            eval_blocks_caliper_scalar(
+                                slice,
+                                b.slot_count as usize,
+                                wx,
+                                wy,
+                                obs_caliper,
+                                mp,
+                                &mut best,
+                            );
+                        } else {
+                            eval_blocks_pos_only_scalar(
+                                slice,
+                                b.slot_count as usize,
+                                wx,
+                                wy,
+                                mp,
+                                &mut best,
+                            );
                         }
+                        break;
                     }
+                    pos = (pos + 1) & mask;
                 }
             }
         }
-
         best
     }
 }
@@ -584,12 +671,12 @@ fn wrap_angle_slow(mut a: f64) -> f64 {
 
 /// Pre-validated observation stored in compact `f32` scratch to avoid per-step allocations.
 #[derive(Clone, Copy, Debug)]
-struct ValidObs {
-    x_m: f32,
-    y_m: f32,
-    caliper_m: f32,
-    conf_weight: f32,
-    has_caliper: bool,
+pub(crate) struct ValidObs {
+    pub(crate) x_m: f32,
+    pub(crate) y_m: f32,
+    pub(crate) caliper_m: f32,
+    pub(crate) conf_weight: f32,
+    pub(crate) has_caliper: bool,
 }
 
 /// Per-row vote accumulator for deterministic `matched_row_id` inference.
@@ -603,7 +690,7 @@ struct RowVote {
 /// Online trunk-width-augmented particle filter (`SeeTree`, `arxiv:2504.10764`).
 ///
 /// Maintains a deterministic set of planar pose hypotheses `(x_m, y_m, theta_rad, weight)`
-/// against a local 2D spatial grid hash of surveyed `PlantingSlot` landmarks.
+/// against a local 2D spatial grid of surveyed `PlantingSlot` landmarks.
 #[derive(Clone, Debug)]
 pub struct SeeTreeFilter {
     cfg: SeeTreeConfig,
@@ -611,18 +698,16 @@ pub struct SeeTreeFilter {
     grid: SpatialGrid,
     // Public-facing AoS view kept synced for `&[Particle]` callers.
     particles: Vec<Particle>,
-    // Contiguous SoA particle storage for auto-vectorized predict/update/estimate hot loops.
+    // Contiguous SoA particle storage for vectorized predict/update/estimate hot loops.
     xs: Vec<f64>,
     ys: Vec<f64>,
-    thetas: Vec<f64>,
-    weights: Vec<f64>,
-    log_w: Vec<f64>,
-    cos_t: Vec<f64>,
-    sin_t: Vec<f64>,
     px_rel: Vec<f32>,
     py_rel: Vec<f32>,
+    thetas_f32: Vec<f32>,
     cos_f32: Vec<f32>,
     sin_f32: Vec<f32>,
+    weights_f32: Vec<f32>,
+    log_w_f32: Vec<f32>,
     // Deterministic 128-layer Ziggurat RNG.
     rng: FastRng,
     in_headland: bool,
@@ -631,15 +716,16 @@ pub struct SeeTreeFilter {
     scratch_particles: Vec<Particle>,
     scratch_xs: Vec<f64>,
     scratch_ys: Vec<f64>,
-    scratch_thetas: Vec<f64>,
-    scratch_cos_t: Vec<f64>,
-    scratch_sin_t: Vec<f64>,
     scratch_px_rel: Vec<f32>,
     scratch_py_rel: Vec<f32>,
+    scratch_thetas_f32: Vec<f32>,
     scratch_cos_f32: Vec<f32>,
     scratch_sin_f32: Vec<f32>,
-    step_ll: Vec<f64>,
-    trial_w: Vec<f64>,
+    noise_ds: Vec<f32>,
+    noise_dlat: Vec<f32>,
+    noise_dth: Vec<f32>,
+    step_ll_f32: Vec<f32>,
+    trial_w_f32: Vec<f32>,
     particle_row: Vec<u32>,
     particle_matches: Vec<u16>,
     particle_d2_sum: Vec<f32>,
@@ -693,20 +779,19 @@ impl SeeTreeFilter {
 
         let mut rng = FastRng::new(seed);
         let inv_n = 1.0 / (num_particles as f64);
-        let init_log_w = -libm::log(num_particles as f64);
+        let inv_n_f32 = inv_n as f32;
+        let init_log_w = -libm::log(num_particles as f64) as f32;
 
         let mut particles = Vec::with_capacity(num_particles);
         let mut xs = Vec::with_capacity(num_particles);
         let mut ys = Vec::with_capacity(num_particles);
-        let mut thetas = Vec::with_capacity(num_particles);
-        let weights = vec![inv_n; num_particles];
-        let log_w = vec![init_log_w; num_particles];
-        let mut cos_t = Vec::with_capacity(num_particles);
-        let mut sin_t = Vec::with_capacity(num_particles);
         let mut px_rel = Vec::with_capacity(num_particles);
         let mut py_rel = Vec::with_capacity(num_particles);
+        let mut thetas_f32 = Vec::with_capacity(num_particles);
         let mut cos_f32 = Vec::with_capacity(num_particles);
         let mut sin_f32 = Vec::with_capacity(num_particles);
+        let weights_f32 = vec![inv_n_f32; num_particles];
+        let log_w_f32 = vec![init_log_w; num_particles];
 
         for _ in 0..num_particles {
             let x_m = init_pose.x_m + rng.next_normal() * init_std.x_m;
@@ -722,11 +807,9 @@ impl SeeTreeFilter {
             });
             xs.push(x_m);
             ys.push(y_m);
-            thetas.push(theta_rad);
-            cos_t.push(c);
-            sin_t.push(s);
             px_rel.push((x_m - ox) as f32);
             py_rel.push((y_m - oy) as f32);
+            thetas_f32.push(theta_rad as f32);
             cos_f32.push(c as f32);
             sin_f32.push(s as f32);
         }
@@ -745,30 +828,29 @@ impl SeeTreeFilter {
             particles,
             xs,
             ys,
-            thetas,
-            weights,
-            log_w,
-            cos_t,
-            sin_t,
             px_rel,
             py_rel,
+            thetas_f32,
             cos_f32,
             sin_f32,
+            weights_f32,
+            log_w_f32,
             rng,
             in_headland: false,
             matched_row_id: None,
             scratch_particles: vec![zero_p; num_particles],
             scratch_xs: vec![0.0; num_particles],
             scratch_ys: vec![0.0; num_particles],
-            scratch_thetas: vec![0.0; num_particles],
-            scratch_cos_t: vec![0.0; num_particles],
-            scratch_sin_t: vec![0.0; num_particles],
             scratch_px_rel: vec![0.0; num_particles],
             scratch_py_rel: vec![0.0; num_particles],
+            scratch_thetas_f32: vec![0.0; num_particles],
             scratch_cos_f32: vec![0.0; num_particles],
             scratch_sin_f32: vec![0.0; num_particles],
-            step_ll: vec![0.0; num_particles],
-            trial_w: vec![0.0; num_particles],
+            noise_ds: vec![0.0; num_particles],
+            noise_dlat: vec![0.0; num_particles],
+            noise_dth: vec![0.0; num_particles],
+            step_ll_f32: vec![0.0; num_particles],
+            trial_w_f32: vec![0.0; num_particles],
             particle_row: vec![NO_ROW; num_particles],
             particle_matches: vec![0; num_particles],
             particle_d2_sum: vec![0.0; num_particles],
@@ -780,8 +862,8 @@ impl SeeTreeFilter {
     /// Propagates all particles forward using an incremental odometry step.
     ///
     /// Uses midpoint heading integration (accurate through curved headland U-turns),
-    /// 8-wide SIMD-friendly SoA chunks, 1-trig half-step angle addition, and 128-layer
-    /// Ziggurat Gaussian noise. Non-finite odometry inputs are ignored cleanly.
+    /// vectorized polynomial `sincos_f32` when `simd` is enabled, and 128-layer Ziggurat
+    /// Gaussian noise. Non-finite odometry inputs are ignored cleanly.
     pub fn predict(&mut self, odom: OdomStep) {
         if !odom.ds_m.is_finite() || !odom.dtheta_rad.is_finite() || !odom.dlat_m.is_finite() {
             return;
@@ -813,83 +895,50 @@ impl SeeTreeFilter {
         let oy = self.grid.origin_y;
         let n = self.xs.len();
 
-        // 8-wide chunked SoA loop: computes trig ONCE per particle (at theta_mid) and derives
-        // `(sin_new, cos_new)` via cheap small-angle half-step addition.
-        let chunks = n / 8;
-        for blk in 0..chunks {
-            let base = blk * 8;
-            let mut ds = [0.0_f64; 8];
-            let mut dlat = [0.0_f64; 8];
-            let mut dth = [0.0_f64; 8];
-            for k in 0..8 {
-                ds[k] = odom.ds_m + self.rng.next_normal() * sig_s;
-                dlat[k] = odom.dlat_m + self.rng.next_normal() * sig_lat;
-                dth[k] = odom.dtheta_rad + self.rng.next_normal() * sig_theta;
-            }
-
-            let mut sm = [0.0_f64; 8];
-            let mut cm = [0.0_f64; 8];
-            let mut sn = [0.0_f64; 8];
-            let mut cn = [0.0_f64; 8];
-            let mut th_new = [0.0_f64; 8];
-            for k in 0..8 {
-                let th = self.thetas[base + k];
-                let half_dt = 0.5 * dth[k];
-                let (s0, c0) = fast_sincos_f64(th + half_dt);
-                let (sh, ch) = fast_sincos_small_f64(half_dt);
-                sm[k] = s0;
-                cm[k] = c0;
-                sn[k] = s0 * ch + c0 * sh;
-                cn[k] = c0 * ch - s0 * sh;
-                th_new[k] = wrap_angle(th + dth[k]);
-            }
-
-            for k in 0..8 {
-                let idx = base + k;
-                let x = self.xs[idx] + cm[k] * ds[k] - sm[k] * dlat[k];
-                let y = self.ys[idx] + sm[k] * ds[k] + cm[k] * dlat[k];
-                let t = th_new[k];
-                self.xs[idx] = x;
-                self.ys[idx] = y;
-                self.thetas[idx] = t;
-                self.cos_t[idx] = cn[k];
-                self.sin_t[idx] = sn[k];
-                self.px_rel[idx] = (x - ox) as f32;
-                self.py_rel[idx] = (y - oy) as f32;
-                self.cos_f32[idx] = cn[k] as f32;
-                self.sin_f32[idx] = sn[k] as f32;
-                self.particles[idx].x_m = x;
-                self.particles[idx].y_m = y;
-                self.particles[idx].theta_rad = t;
-            }
+        for i in 0..n {
+            self.noise_ds[i] = (odom.ds_m + self.rng.next_normal() * sig_s) as f32;
+            self.noise_dlat[i] = (odom.dlat_m + self.rng.next_normal() * sig_lat) as f32;
+            self.noise_dth[i] = (odom.dtheta_rad + self.rng.next_normal() * sig_theta) as f32;
         }
 
-        for idx in (chunks * 8)..n {
-            let ds = odom.ds_m + self.rng.next_normal() * sig_s;
-            let dlat = odom.dlat_m + self.rng.next_normal() * sig_lat;
-            let dth = odom.dtheta_rad + self.rng.next_normal() * sig_theta;
-            let th = self.thetas[idx];
-            let half_dt = 0.5 * dth;
-            let (sm, cm) = fast_sincos_f64(th + half_dt);
-            let (sh, ch) = fast_sincos_small_f64(half_dt);
-            let sn = sm * ch + cm * sh;
-            let cn = cm * ch - sm * sh;
-            let t = wrap_angle(th + dth);
-            let x = self.xs[idx] + cm * ds - sm * dlat;
-            let y = self.ys[idx] + sm * ds + cm * dlat;
+        #[cfg(feature = "simd")]
+        crate::simd::predict_particles_batch(
+            &mut self.xs,
+            &mut self.ys,
+            &mut self.px_rel,
+            &mut self.py_rel,
+            &mut self.thetas_f32,
+            &mut self.cos_f32,
+            &mut self.sin_f32,
+            &mut self.particles,
+            &self.noise_ds,
+            &self.noise_dlat,
+            &self.noise_dth,
+            ox,
+            oy,
+        );
 
-            self.xs[idx] = x;
-            self.ys[idx] = y;
-            self.thetas[idx] = t;
-            self.cos_t[idx] = cn;
-            self.sin_t[idx] = sn;
-            self.px_rel[idx] = (x - ox) as f32;
-            self.py_rel[idx] = (y - oy) as f32;
-            self.cos_f32[idx] = cn as f32;
-            self.sin_f32[idx] = sn as f32;
-            self.particles[idx].x_m = x;
-            self.particles[idx].y_m = y;
-            self.particles[idx].theta_rad = t;
+        #[cfg(not(feature = "simd"))]
+        for i in 0..n {
+            let th = self.thetas_f32[i];
+            let dt = self.noise_dth[i];
+            let (sm, cm) = fast_sincos_f32(th + 0.5 * dt);
+            let th_new = wrap_angle_f32(th + dt);
+            let (sn, cn) = fast_sincos_f32(th_new);
+            let dx = cm * self.noise_ds[i] - sm * self.noise_dlat[i];
+            let dy = sm * self.noise_ds[i] + cm * self.noise_dlat[i];
+            let x = self.xs[i] + dx as f64;
+            let y = self.ys[i] + dy as f64;
+            self.xs[i] = x;
+            self.ys[i] = y;
+            self.px_rel[i] = (x - ox) as f32;
+            self.py_rel[i] = (y - oy) as f32;
+            self.thetas_f32[i] = th_new;
+            self.cos_f32[i] = cn;
+            self.sin_f32[i] = sn;
+            self.particles[i].x_m = x;
+            self.particles[i].y_m = y;
+            self.particles[i].theta_rad = th_new as f64;
         }
     }
 
@@ -926,135 +975,180 @@ impl SeeTreeFilter {
 
         let n = self.xs.len();
         let mp = self.match_params;
-        let max_dist_sq_f32 = mp.max_dist_sq;
-        let obs_slice = &self.valid_obs;
 
-        let mut min_ll = f64::INFINITY;
-        let mut max_ll = f64::NEG_INFINITY;
+        let (min_ll, max_ll) = match &self.grid.storage {
+            GridStorage::DilatedDense { nx, ny, cells } => {
+                #[cfg(feature = "simd")]
+                {
+                    crate::simd::eval_particles_dilated(
+                        &self.px_rel,
+                        &self.py_rel,
+                        &self.cos_f32,
+                        &self.sin_f32,
+                        &self.valid_obs,
+                        *nx,
+                        *ny,
+                        self.grid.inv_cell_m,
+                        cells,
+                        &self.grid.blocks,
+                        &mp,
+                        &mut self.step_ll_f32,
+                        &mut self.particle_row,
+                        &mut self.particle_matches,
+                        &mut self.particle_d2_sum,
+                    )
+                }
+                #[cfg(not(feature = "simd"))]
+                {
+                    eval_particles_dilated_scalar_local(
+                        &self.px_rel,
+                        &self.py_rel,
+                        &self.cos_f32,
+                        &self.sin_f32,
+                        &self.valid_obs,
+                        *nx,
+                        *ny,
+                        self.grid.inv_cell_m,
+                        cells,
+                        &self.grid.blocks,
+                        &mp,
+                        &mut self.step_ll_f32,
+                        &mut self.particle_row,
+                        &mut self.particle_matches,
+                        &mut self.particle_d2_sum,
+                    )
+                }
+            }
+            GridStorage::Hashed { mask, buckets } => {
+                let mut min_ll = f32::INFINITY;
+                let mut max_ll = f32::NEG_INFINITY;
+                for i in 0..n {
+                    let px = self.px_rel[i];
+                    let py = self.py_rel[i];
+                    let c = self.cos_f32[i];
+                    let s = self.sin_f32[i];
 
-        // Evaluate all particles using contiguous L1-resident `f32` SoA arrays + 1-cell dilated grid.
-        for i in 0..n {
-            let px = self.px_rel[i];
-            let py = self.py_rel[i];
-            let c = self.cos_f32[i];
-            let s = self.sin_f32[i];
+                    let mut ll = 0.0_f32;
+                    let mut total_matches: u16 = 0;
+                    let mut r0 = NO_ROW;
+                    let mut c0: u16 = 0;
+                    let mut d0 = 0.0_f32;
+                    let mut r1 = NO_ROW;
+                    let mut c1: u16 = 0;
+                    let mut d1 = 0.0_f32;
+                    let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
+                    let mut extra_len = 0usize;
 
-            let mut ll = 0.0_f32;
-            let mut total_matches: u16 = 0;
-
-            // Register-resident 2-row fast tracker (covers >99% of orchard frames without array loop).
-            let mut r0 = NO_ROW;
-            let mut c0: u16 = 0;
-            let mut d0 = 0.0_f32;
-            let mut r1 = NO_ROW;
-            let mut c1: u16 = 0;
-            let mut d1 = 0.0_f32;
-            let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
-            let mut extra_len = 0usize;
-
-            for obs in obs_slice {
-                let wx = px + c * obs.x_m - s * obs.y_m;
-                let wy = py + s * obs.x_m + c * obs.y_m;
-
-                let (nll, matched_row, d2) =
-                    self.grid
-                        .best_match_f32(wx, wy, obs.caliper_m, obs.has_caliper, &mp);
-                ll -= obs.conf_weight * nll;
-
-                if matched_row != NO_ROW {
-                    total_matches = total_matches.saturating_add(1);
-                    if r0 == matched_row {
-                        c0 = c0.saturating_add(1);
-                        d0 += d2;
-                    } else if r0 == NO_ROW {
-                        r0 = matched_row;
-                        c0 = 1;
-                        d0 = d2;
-                    } else if r1 == matched_row {
-                        c1 = c1.saturating_add(1);
-                        d1 += d2;
-                    } else if r1 == NO_ROW {
-                        r1 = matched_row;
-                        c1 = 1;
-                        d1 = d2;
-                    } else {
-                        let mut found = false;
-                        for entry in &mut extra_rows[..extra_len] {
-                            if entry.0 == matched_row {
-                                entry.1 = entry.1.saturating_add(1);
-                                entry.2 += d2;
-                                found = true;
-                                break;
+                    for obs in &self.valid_obs {
+                        let wx = px + c * obs.x_m - s * obs.y_m;
+                        let wy = py + s * obs.x_m + c * obs.y_m;
+                        let (nll, matched_row, d2) = self.grid.best_match_hashed_f32(
+                            *mask,
+                            buckets,
+                            wx,
+                            wy,
+                            obs.caliper_m,
+                            obs.has_caliper,
+                            &mp,
+                        );
+                        ll -= obs.conf_weight * nll;
+                        if matched_row != NO_ROW {
+                            total_matches = total_matches.saturating_add(1);
+                            if r0 == matched_row {
+                                c0 = c0.saturating_add(1);
+                                d0 += d2;
+                            } else if r0 == NO_ROW {
+                                r0 = matched_row;
+                                c0 = 1;
+                                d0 = d2;
+                            } else if r1 == matched_row {
+                                c1 = c1.saturating_add(1);
+                                d1 += d2;
+                            } else if r1 == NO_ROW {
+                                r1 = matched_row;
+                                c1 = 1;
+                                d1 = d2;
+                            } else {
+                                let mut found = false;
+                                for entry in &mut extra_rows[..extra_len] {
+                                    if entry.0 == matched_row {
+                                        entry.1 = entry.1.saturating_add(1);
+                                        entry.2 += d2;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if !found && extra_len < extra_rows.len() {
+                                    extra_rows[extra_len] = (matched_row, 1, d2);
+                                    extra_len += 1;
+                                }
                             }
                         }
-                        if !found && extra_len < extra_rows.len() {
-                            extra_rows[extra_len] = (matched_row, 1, d2);
-                            extra_len += 1;
+                    }
+
+                    let mut dom_row = r0;
+                    let mut dom_count = c0;
+                    let mut dom_d2 = d0;
+                    if r1 != NO_ROW
+                        && (c1 > dom_count
+                            || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
+                    {
+                        dom_row = r1;
+                        dom_count = c1;
+                        dom_d2 = d1;
+                    }
+                    for &(rid, cnt, d2_sum) in &extra_rows[..extra_len] {
+                        if cnt > dom_count
+                            || (cnt == dom_count
+                                && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
+                        {
+                            dom_row = rid;
+                            dom_count = cnt;
+                            dom_d2 = d2_sum;
                         }
                     }
-                }
-            }
 
-            let mut dom_row = r0;
-            let mut dom_count = c0;
-            let mut dom_d2 = d0;
-            if r1 != NO_ROW
-                && (c1 > dom_count
-                    || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
-            {
-                dom_row = r1;
-                dom_count = c1;
-                dom_d2 = d1;
-            }
-            if extra_len > 0 {
-                for &(rid, cnt, d2_sum) in &extra_rows[..extra_len] {
-                    if cnt > dom_count
-                        || (cnt == dom_count
-                            && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
-                    {
-                        dom_row = rid;
-                        dom_count = cnt;
-                        dom_d2 = d2_sum;
+                    self.step_ll_f32[i] = ll;
+                    self.particle_row[i] = dom_row;
+                    self.particle_matches[i] = total_matches;
+                    self.particle_d2_sum[i] = if dom_count > 0 {
+                        dom_d2 / (dom_count as f32)
+                    } else {
+                        mp.max_dist_sq
+                    };
+                    if ll < min_ll {
+                        min_ll = ll;
+                    }
+                    if ll > max_ll {
+                        max_ll = ll;
                     }
                 }
+                (min_ll, max_ll)
             }
+        };
 
-            let ll_f64 = ll as f64;
-            self.step_ll[i] = ll_f64;
-            self.particle_row[i] = dom_row;
-            self.particle_matches[i] = total_matches;
-            self.particle_d2_sum[i] = if dom_count > 0 {
-                dom_d2 / (dom_count as f32)
-            } else {
-                max_dist_sq_f32
-            };
-
-            if ll_f64 < min_ll {
-                min_ll = ll_f64;
-            }
-            if ll_f64 > max_ll {
-                max_ll = ll_f64;
-            }
-        }
-
-        // Compute posterior weights with adaptive tempering floor using direct `log_w`.
+        // Compute posterior weights with adaptive tempering floor using direct `log_w_f32`.
         let n_f = n as f64;
         let min_step_n_eff = (0.08 * n_f).max(2.0).min(0.5 * n_f);
-        let mut chosen_alpha = 1.0_f64;
+        let mut chosen_alpha = 1.0_f32;
         let (mut n_eff, mut max_lw, mut sum_w) =
-            evaluate_tempered_weights(&self.log_w, &self.step_ll, 1.0, &mut self.trial_w);
+            evaluate_tempered_weights_dispatch(&self.log_w_f32, &self.step_ll_f32, 1.0, &mut self.trial_w_f32);
 
-        if n > 2 && n_eff < min_step_n_eff && (max_ll - min_ll) > 1e-9 {
-            let mut lo = 0.05;
-            let mut hi = 1.0;
+        if n > 2 && n_eff < min_step_n_eff && ((max_ll - min_ll) as f64) > 1e-6 {
+            let mut lo = 0.05_f32;
+            let mut hi = 1.0_f32;
             let mut best_alpha = lo;
-            let mut best_res: Option<(f64, f64, f64)> = None;
+            let mut best_res: Option<(f64, f32, f64)> = None;
             let target_hi = 1.25 * min_step_n_eff;
 
             for _ in 0..6 {
                 let mid = 0.5 * (lo + hi);
-                let res =
-                    evaluate_tempered_weights(&self.log_w, &self.step_ll, mid, &mut self.trial_w);
+                let res = evaluate_tempered_weights_dispatch(
+                    &self.log_w_f32,
+                    &self.step_ll_f32,
+                    mid,
+                    &mut self.trial_w_f32,
+                );
                 if res.0 >= min_step_n_eff {
                     best_alpha = mid;
                     best_res = Some(res);
@@ -1068,37 +1162,46 @@ impl SeeTreeFilter {
             }
             chosen_alpha = best_alpha;
             let res = if let Some(r) = best_res {
-                if (best_alpha - 0.5 * (lo + hi)).abs() > 1e-12 {
-                    evaluate_tempered_weights(
-                        &self.log_w,
-                        &self.step_ll,
+                if abs_f32(best_alpha - 0.5 * (lo + hi)) > 1e-6 {
+                    evaluate_tempered_weights_dispatch(
+                        &self.log_w_f32,
+                        &self.step_ll_f32,
                         best_alpha,
-                        &mut self.trial_w,
+                        &mut self.trial_w_f32,
                     )
                 } else {
                     r
                 }
             } else {
-                evaluate_tempered_weights(&self.log_w, &self.step_ll, best_alpha, &mut self.trial_w)
+                evaluate_tempered_weights_dispatch(
+                    &self.log_w_f32,
+                    &self.step_ll_f32,
+                    best_alpha,
+                    &mut self.trial_w_f32,
+                )
             };
             n_eff = res.0;
             max_lw = res.1;
             sum_w = res.2;
         }
 
-        self.weights.copy_from_slice(&self.trial_w);
+        self.weights_f32.copy_from_slice(&self.trial_w_f32);
 
         // Infer matched_row_id and headland re-lock from weighted trunk matches.
         self.update_row_lock();
 
-        // Compute exact weighted posterior estimate before resampling introduces Monte Carlo variance.
-        let estimate = compute_estimate_soa(
+        // Compute weighted posterior estimate before resampling introduces Monte Carlo variance.
+        let estimate = compute_estimate_dispatch(
             &self.xs,
             &self.ys,
-            &self.thetas,
-            &self.cos_t,
-            &self.sin_t,
-            &self.weights,
+            &self.px_rel,
+            &self.py_rel,
+            &self.thetas_f32,
+            &self.cos_f32,
+            &self.sin_f32,
+            &self.weights_f32,
+            self.grid.origin_x,
+            self.grid.origin_y,
             n_eff,
             self.matched_row_id,
             self.in_headland,
@@ -1109,16 +1212,16 @@ impl SeeTreeFilter {
             self.systematic_resample();
         } else {
             for i in 0..n {
-                self.particles[i].weight = self.weights[i];
+                self.particles[i].weight = self.weights_f32[i] as f64;
             }
             if sum_w > 0.0 && sum_w.is_finite() {
-                let log_norm = max_lw + libm::log(sum_w);
+                let log_norm = max_lw + libm::log(sum_w) as f32;
                 for i in 0..n {
-                    let lw = self.log_w[i] + chosen_alpha * self.step_ll[i] - log_norm;
-                    self.log_w[i] = if lw > -700.0 { lw } else { -700.0 };
+                    let lw = self.log_w_f32[i] + chosen_alpha * self.step_ll_f32[i] - log_norm;
+                    self.log_w_f32[i] = if lw > -80.0 { lw } else { -80.0 };
                 }
             } else {
-                self.log_w.fill(-libm::log(n_f));
+                self.log_w_f32.fill(-libm::log(n_f) as f32);
             }
         }
 
@@ -1127,18 +1230,29 @@ impl SeeTreeFilter {
 
     /// Returns the current posterior pose estimate computed from the particle cloud.
     pub fn estimate(&self) -> PoseEstimate {
-        let mut sum_w2 = 0.0;
-        for &w in &self.weights {
-            sum_w2 += w * w;
-        }
+        #[cfg(feature = "simd")]
+        let sum_w2 = crate::simd::sum_w2_f32(&self.weights_f32);
+        #[cfg(not(feature = "simd"))]
+        let sum_w2 = {
+            let mut s = 0.0_f64;
+            for &w in &self.weights_f32 {
+                let wf = w as f64;
+                s += wf * wf;
+            }
+            s
+        };
         let n_eff = if sum_w2 > 0.0 { 1.0 / sum_w2 } else { 0.0 };
-        compute_estimate_soa(
+        compute_estimate_dispatch(
             &self.xs,
             &self.ys,
-            &self.thetas,
-            &self.cos_t,
-            &self.sin_t,
-            &self.weights,
+            &self.px_rel,
+            &self.py_rel,
+            &self.thetas_f32,
+            &self.cos_f32,
+            &self.sin_f32,
+            &self.weights_f32,
+            self.grid.origin_x,
+            self.grid.origin_y,
             n_eff,
             self.matched_row_id,
             self.in_headland,
@@ -1168,8 +1282,8 @@ impl SeeTreeFilter {
         let mut weighted_matches = 0.0;
         let mut total_vote_w = 0.0;
 
-        for i in 0..self.weights.len() {
-            let w = self.weights[i];
+        for i in 0..self.weights_f32.len() {
+            let w = self.weights_f32[i] as f64;
             let m = self.particle_matches[i] as f64;
             weighted_matches += w * m;
             let rid = self.particle_row[i];
@@ -1228,33 +1342,32 @@ impl SeeTreeFilter {
     fn systematic_resample(&mut self) {
         let n = self.xs.len();
         let inv_n = 1.0 / (n as f64);
+        let inv_n_f32 = inv_n as f32;
         let u0 = self.rng.next_f64() * inv_n;
 
-        let mut cdf = self.weights[0];
+        let mut cdf = self.weights_f32[0] as f64;
         let mut idx = 0usize;
 
         for m in 0..n {
             let u = u0 + (m as f64) * inv_n;
             while u > cdf && idx + 1 < n {
                 idx += 1;
-                cdf += self.weights[idx];
+                cdf += self.weights_f32[idx] as f64;
             }
             let x = self.xs[idx];
             let y = self.ys[idx];
-            let t = self.thetas[idx];
+            let t = self.thetas_f32[idx];
             self.scratch_xs[m] = x;
             self.scratch_ys[m] = y;
-            self.scratch_thetas[m] = t;
-            self.scratch_cos_t[m] = self.cos_t[idx];
-            self.scratch_sin_t[m] = self.sin_t[idx];
             self.scratch_px_rel[m] = self.px_rel[idx];
             self.scratch_py_rel[m] = self.py_rel[idx];
+            self.scratch_thetas_f32[m] = t;
             self.scratch_cos_f32[m] = self.cos_f32[idx];
             self.scratch_sin_f32[m] = self.sin_f32[idx];
             self.scratch_particles[m] = Particle {
                 x_m: x,
                 y_m: y,
-                theta_rad: t,
+                theta_rad: t as f64,
                 weight: inv_n,
             };
         }
@@ -1262,16 +1375,287 @@ impl SeeTreeFilter {
         core::mem::swap(&mut self.particles, &mut self.scratch_particles);
         core::mem::swap(&mut self.xs, &mut self.scratch_xs);
         core::mem::swap(&mut self.ys, &mut self.scratch_ys);
-        core::mem::swap(&mut self.thetas, &mut self.scratch_thetas);
-        core::mem::swap(&mut self.cos_t, &mut self.scratch_cos_t);
-        core::mem::swap(&mut self.sin_t, &mut self.scratch_sin_t);
         core::mem::swap(&mut self.px_rel, &mut self.scratch_px_rel);
         core::mem::swap(&mut self.py_rel, &mut self.scratch_py_rel);
+        core::mem::swap(&mut self.thetas_f32, &mut self.scratch_thetas_f32);
         core::mem::swap(&mut self.cos_f32, &mut self.scratch_cos_f32);
         core::mem::swap(&mut self.sin_f32, &mut self.scratch_sin_f32);
 
-        self.weights.fill(inv_n);
-        self.log_w.fill(-libm::log(n as f64));
+        self.weights_f32.fill(inv_n_f32);
+        self.log_w_f32.fill(-libm::log(n as f64) as f32);
+    }
+}
+
+#[cfg(not(feature = "simd"))]
+#[allow(clippy::too_many_arguments)]
+fn eval_particles_dilated_scalar_local(
+    px_rel: &[f32],
+    py_rel: &[f32],
+    cos_f32: &[f32],
+    sin_f32: &[f32],
+    obs_slice: &[ValidObs],
+    nx: u32,
+    ny: u32,
+    inv_cell_m: f32,
+    cells: &[CellSpan],
+    blocks: &[GridCellBlock8],
+    mp: &MatchParams,
+    step_ll: &mut [f32],
+    particle_row: &mut [u32],
+    particle_matches: &mut [u16],
+    particle_d2_sum: &mut [f32],
+) -> (f32, f32) {
+    let n = px_rel.len();
+    let nx_usize = nx as usize;
+    let mut min_ll = f32::INFINITY;
+    let mut max_ll = f32::NEG_INFINITY;
+
+    for i in 0..n {
+        let px = px_rel[i];
+        let py = py_rel[i];
+        let c = cos_f32[i];
+        let s = sin_f32[i];
+
+        let mut ll = 0.0_f32;
+        let mut total_matches: u16 = 0;
+        let mut r0 = NO_ROW;
+        let mut c0: u16 = 0;
+        let mut d0 = 0.0_f32;
+        let mut r1 = NO_ROW;
+        let mut c1: u16 = 0;
+        let mut d1 = 0.0_f32;
+        let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
+        let mut extra_len = 0usize;
+
+        for obs in obs_slice {
+            let wx = px + c * obs.x_m - s * obs.y_m;
+            let wy = py + s * obs.x_m + c * obs.y_m;
+            let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+
+            if wx >= 0.0 && wy >= 0.0 {
+                let cx = (wx * inv_cell_m) as u32;
+                let cy = (wy * inv_cell_m) as u32;
+                if cx < nx && cy < ny {
+                    let span = cells[(cy as usize) * nx_usize + (cx as usize)];
+                    if span.slot_count > 0 {
+                        let b_start = span.block_start as usize;
+                        let b_count = (span.slot_count as usize).div_ceil(8);
+                        let slice = &blocks[b_start..b_start + b_count];
+                        if obs.has_caliper {
+                            eval_blocks_caliper_scalar(
+                                slice,
+                                span.slot_count as usize,
+                                wx,
+                                wy,
+                                obs.caliper_m,
+                                mp,
+                                &mut best,
+                            );
+                        } else {
+                            eval_blocks_pos_only_scalar(
+                                slice,
+                                span.slot_count as usize,
+                                wx,
+                                wy,
+                                mp,
+                                &mut best,
+                            );
+                        }
+                    }
+                }
+            }
+
+            ll -= obs.conf_weight * best.0;
+            let matched_row = best.1;
+            if matched_row != NO_ROW {
+                let d2 = best.2;
+                total_matches = total_matches.saturating_add(1);
+                if r0 == matched_row {
+                    c0 = c0.saturating_add(1);
+                    d0 += d2;
+                } else if r0 == NO_ROW {
+                    r0 = matched_row;
+                    c0 = 1;
+                    d0 = d2;
+                } else if r1 == matched_row {
+                    c1 = c1.saturating_add(1);
+                    d1 += d2;
+                } else if r1 == NO_ROW {
+                    r1 = matched_row;
+                    c1 = 1;
+                    d1 = d2;
+                } else {
+                    let mut found = false;
+                    for entry in &mut extra_rows[..extra_len] {
+                        if entry.0 == matched_row {
+                            entry.1 = entry.1.saturating_add(1);
+                            entry.2 += d2;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found && extra_len < extra_rows.len() {
+                        extra_rows[extra_len] = (matched_row, 1, d2);
+                        extra_len += 1;
+                    }
+                }
+            }
+        }
+
+        let mut dom_row = r0;
+        let mut dom_count = c0;
+        let mut dom_d2 = d0;
+        if r1 != NO_ROW
+            && (c1 > dom_count || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
+        {
+            dom_row = r1;
+            dom_count = c1;
+            dom_d2 = d1;
+        }
+        for &(rid, cnt, d2_sum) in &extra_rows[..extra_len] {
+            if cnt > dom_count
+                || (cnt == dom_count && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
+            {
+                dom_row = rid;
+                dom_count = cnt;
+                dom_d2 = d2_sum;
+            }
+        }
+
+        step_ll[i] = ll;
+        particle_row[i] = dom_row;
+        particle_matches[i] = total_matches;
+        particle_d2_sum[i] = if dom_count > 0 {
+            dom_d2 / (dom_count as f32)
+        } else {
+            mp.max_dist_sq
+        };
+        if ll < min_ll {
+            min_ll = ll;
+        }
+        if ll > max_ll {
+            max_ll = ll;
+        }
+    }
+
+    (min_ll, max_ll)
+}
+
+#[inline]
+fn evaluate_tempered_weights_dispatch(
+    prev_log_w: &[f32],
+    step_ll: &[f32],
+    alpha: f32,
+    out_w: &mut [f32],
+) -> (f64, f32, f64) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::evaluate_tempered_weights(prev_log_w, step_ll, alpha, out_w)
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let n = prev_log_w.len();
+        let mut max_lw = f32::NEG_INFINITY;
+        for i in 0..n {
+            let lw = prev_log_w[i] + alpha * step_ll[i];
+            if lw > max_lw {
+                max_lw = lw;
+            }
+        }
+        let mut sum_w = 0.0_f64;
+        for i in 0..n {
+            let w = fast_exp_neg_f32(prev_log_w[i] + alpha * step_ll[i] - max_lw);
+            out_w[i] = w;
+            sum_w += w as f64;
+        }
+        if sum_w <= 0.0 || !sum_w.is_finite() {
+            let inv_n = 1.0_f32 / (n as f32);
+            out_w.fill(inv_n);
+            return (n as f64, max_lw, 0.0);
+        }
+        let inv_sum = (1.0 / sum_w) as f32;
+        let mut sum_w2 = 0.0_f64;
+        for w in out_w.iter_mut() {
+            let wn = *w * inv_sum;
+            *w = wn;
+            sum_w2 += (wn as f64) * (wn as f64);
+        }
+        let n_eff = if sum_w2 > 0.0 { 1.0 / sum_w2 } else { n as f64 };
+        (n_eff, max_lw, sum_w)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn compute_estimate_dispatch(
+    xs: &[f64],
+    ys: &[f64],
+    px_rel: &[f32],
+    py_rel: &[f32],
+    thetas_f32: &[f32],
+    cos_f32: &[f32],
+    sin_f32: &[f32],
+    weights: &[f32],
+    origin_x: f64,
+    origin_y: f64,
+    n_eff: f64,
+    matched_row_id: Option<u32>,
+    in_headland: bool,
+) -> PoseEstimate {
+    #[cfg(feature = "simd")]
+    let (x_mean, y_mean, theta_mean, var_x, var_y, var_theta) =
+        crate::simd::compute_estimate_moments(
+            xs, ys, px_rel, py_rel, thetas_f32, cos_f32, sin_f32, weights, origin_x, origin_y,
+        );
+
+    #[cfg(not(feature = "simd"))]
+    let (x_mean, y_mean, theta_mean, var_x, var_y, var_theta) = {
+        let n = weights.len();
+        let mut xm = 0.0_f64;
+        let mut ym = 0.0_f64;
+        let mut sm = 0.0_f64;
+        let mut cm = 0.0_f64;
+        for i in 0..n {
+            let w = weights[i] as f64;
+            xm += w * xs[i];
+            ym += w * ys[i];
+            sm += w * sin_f32[i] as f64;
+            cm += w * cos_f32[i] as f64;
+        }
+        let theta_mean = libm::atan2(sm, cm);
+        let xm_rel = (xm - origin_x) as f32;
+        let ym_rel = (ym - origin_y) as f32;
+        let tm_f = theta_mean as f32;
+
+        let mut vx = 0.0_f64;
+        let mut vy = 0.0_f64;
+        let mut vt = 0.0_f64;
+        for i in 0..n {
+            let w = weights[i] as f64;
+            let dx = (px_rel[i] - xm_rel) as f64;
+            let dy = (py_rel[i] - ym_rel) as f64;
+            let dth = wrap_angle_f32(thetas_f32[i] - tm_f) as f64;
+            vx += w * dx * dx;
+            vy += w * dy * dy;
+            vt += w * dth * dth;
+        }
+        (xm, ym, theta_mean, vx, vy, vt)
+    };
+
+    PoseEstimate {
+        pose: Pose2D {
+            x_m: x_mean,
+            y_m: y_mean,
+            theta_rad: theta_mean,
+        },
+        std: PoseStd {
+            x_m: fast_sqrt_f64(var_x.max(0.0)),
+            y_m: fast_sqrt_f64(var_y.max(0.0)),
+            theta_rad: fast_sqrt_f64(var_theta.max(0.0)),
+        },
+        n_eff,
+        matched_row_id,
+        in_headland,
     }
 }
 
@@ -1329,173 +1713,4 @@ fn validate_init_inputs(
     }
 
     Ok(())
-}
-
-/// Evaluates normalized posterior weights `w_i ∝ exp(prev_log_w[i] + alpha * step_ll[i])`
-/// using 4-wide SIMD-friendly chunks and branchless `fast_exp_neg_f64`.
-///
-/// Returns `(n_eff, max_lw, sum_w)`.
-fn evaluate_tempered_weights(
-    prev_log_w: &[f64],
-    step_ll: &[f64],
-    alpha: f64,
-    out_w: &mut [f64],
-) -> (f64, f64, f64) {
-    let n = prev_log_w.len();
-    let chunks = n / 4;
-
-    let mut m = [f64::NEG_INFINITY; 4];
-    for c in 0..chunks {
-        let base = c * 4;
-        for k in 0..4 {
-            let lw = prev_log_w[base + k] + alpha * step_ll[base + k];
-            if lw > m[k] {
-                m[k] = lw;
-            }
-        }
-    }
-    let mut max_lw = m[0].max(m[1]).max(m[2].max(m[3]));
-    for i in (chunks * 4)..n {
-        let lw = prev_log_w[i] + alpha * step_ll[i];
-        if lw > max_lw {
-            max_lw = lw;
-        }
-    }
-
-    let mut s_acc = [0.0_f64; 4];
-    for c in 0..chunks {
-        let base = c * 4;
-        for k in 0..4 {
-            let x = prev_log_w[base + k] + alpha * step_ll[base + k] - max_lw;
-            let w = fast_exp_neg_f64(x);
-            out_w[base + k] = w;
-            s_acc[k] += w;
-        }
-    }
-    let mut sum_w = (s_acc[0] + s_acc[1]) + (s_acc[2] + s_acc[3]);
-    for i in (chunks * 4)..n {
-        let w = fast_exp_neg_f64(prev_log_w[i] + alpha * step_ll[i] - max_lw);
-        out_w[i] = w;
-        sum_w += w;
-    }
-
-    if sum_w <= 0.0 || !sum_w.is_finite() {
-        let inv_n = 1.0 / (n as f64);
-        out_w.fill(inv_n);
-        return (n as f64, max_lw, 0.0);
-    }
-
-    let inv_sum = 1.0 / sum_w;
-    let mut w2_acc = [0.0_f64; 4];
-    for c in 0..chunks {
-        let base = c * 4;
-        for k in 0..4 {
-            let wn = out_w[base + k] * inv_sum;
-            out_w[base + k] = wn;
-            w2_acc[k] += wn * wn;
-        }
-    }
-    let mut sum_w2 = (w2_acc[0] + w2_acc[1]) + (w2_acc[2] + w2_acc[3]);
-    for w in &mut out_w[(chunks * 4)..n] {
-        *w *= inv_sum;
-        sum_w2 += (*w) * (*w);
-    }
-
-    let n_eff = if sum_w2 > 0.0 { 1.0 / sum_w2 } else { n as f64 };
-    (n_eff, max_lw, sum_w)
-}
-
-/// Computes weighted mean pose (circular mean via cached `cos_t`/`sin_t`, zero trig calls)
-/// and weighted standard deviations using 4-wide SIMD-friendly SoA reductions.
-#[allow(clippy::too_many_arguments)]
-fn compute_estimate_soa(
-    xs: &[f64],
-    ys: &[f64],
-    thetas: &[f64],
-    cos_t: &[f64],
-    sin_t: &[f64],
-    weights: &[f64],
-    n_eff: f64,
-    matched_row_id: Option<u32>,
-    in_headland: bool,
-) -> PoseEstimate {
-    let n = weights.len();
-    let chunks = n / 4;
-
-    let mut xm = [0.0_f64; 4];
-    let mut ym = [0.0_f64; 4];
-    let mut sm = [0.0_f64; 4];
-    let mut cm = [0.0_f64; 4];
-
-    for c in 0..chunks {
-        let base = c * 4;
-        for k in 0..4 {
-            let w = weights[base + k];
-            xm[k] += w * xs[base + k];
-            ym[k] += w * ys[base + k];
-            sm[k] += w * sin_t[base + k];
-            cm[k] += w * cos_t[base + k];
-        }
-    }
-
-    let mut x_mean = (xm[0] + xm[1]) + (xm[2] + xm[3]);
-    let mut y_mean = (ym[0] + ym[1]) + (ym[2] + ym[3]);
-    let mut sin_sum = (sm[0] + sm[1]) + (sm[2] + sm[3]);
-    let mut cos_sum = (cm[0] + cm[1]) + (cm[2] + cm[3]);
-
-    for i in (chunks * 4)..n {
-        let w = weights[i];
-        x_mean += w * xs[i];
-        y_mean += w * ys[i];
-        sin_sum += w * sin_t[i];
-        cos_sum += w * cos_t[i];
-    }
-
-    let theta_mean = libm::atan2(sin_sum, cos_sum);
-
-    let mut vx = [0.0_f64; 4];
-    let mut vy = [0.0_f64; 4];
-    let mut vt = [0.0_f64; 4];
-    for c in 0..chunks {
-        let base = c * 4;
-        for k in 0..4 {
-            let w = weights[base + k];
-            let dx = xs[base + k] - x_mean;
-            let dy = ys[base + k] - y_mean;
-            let dth = wrap_angle(thetas[base + k] - theta_mean);
-            vx[k] += w * dx * dx;
-            vy[k] += w * dy * dy;
-            vt[k] += w * dth * dth;
-        }
-    }
-
-    let mut var_x = (vx[0] + vx[1]) + (vx[2] + vx[3]);
-    let mut var_y = (vy[0] + vy[1]) + (vy[2] + vy[3]);
-    let mut var_theta = (vt[0] + vt[1]) + (vt[2] + vt[3]);
-
-    for i in (chunks * 4)..n {
-        let w = weights[i];
-        let dx = xs[i] - x_mean;
-        let dy = ys[i] - y_mean;
-        let dth = wrap_angle(thetas[i] - theta_mean);
-        var_x += w * dx * dx;
-        var_y += w * dy * dy;
-        var_theta += w * dth * dth;
-    }
-
-    PoseEstimate {
-        pose: Pose2D {
-            x_m: x_mean,
-            y_m: y_mean,
-            theta_rad: theta_mean,
-        },
-        std: PoseStd {
-            x_m: fast_sqrt_f64(var_x.max(0.0)),
-            y_m: fast_sqrt_f64(var_y.max(0.0)),
-            theta_rad: fast_sqrt_f64(var_theta.max(0.0)),
-        },
-        n_eff,
-        matched_row_id,
-        in_headland,
-    }
 }
