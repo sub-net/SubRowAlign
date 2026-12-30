@@ -783,3 +783,299 @@ fn seetree_sparse_hashed_grid_and_asymmetric_orientation() {
     assert!(est.pose.theta_rad.abs() < 0.08);
     assert_eq!(est.matched_row_id, Some(3));
 }
+
+#[test]
+fn seetree_huge_init_heading_wraps_in_o1_without_hanging() {
+    // Fix 3 regression: init_pose.theta_rad = +/-1e20 previously caused an infinite loop in
+    // `wrap_angle_slow` because `1e20 - TAU == 1e20` in f64.
+    let slots = build_synthetic_orchard(2, 10, 1.0, 3.0, 0x3333_0001);
+    for &huge_theta in &[1e20_f64, -1e20_f64, 1e100_f64, -1e100_f64] {
+        let filter = SeeTreeFilter::new(
+            &slots,
+            Pose2D {
+                x_m: 2.0,
+                y_m: 0.0,
+                theta_rad: huge_theta,
+            },
+            PoseStd {
+                x_m: 0.1,
+                y_m: 0.1,
+                theta_rad: 0.05,
+            },
+            64,
+            0x1234,
+        )
+        .expect("huge finite init heading must succeed immediately");
+        for p in filter.particles() {
+            assert!(
+                p.theta_rad.is_finite() && (-PI..=PI).contains(&p.theta_rad),
+                "unwrapped heading for {huge_theta}: {}",
+                p.theta_rad
+            );
+        }
+        let est = filter.estimate();
+        assert!(est.pose.theta_rad.is_finite() && (-PI..=PI).contains(&est.pose.theta_rad));
+    }
+}
+
+#[test]
+fn seetree_six_distinct_rows_visible_simultaneously_no_drop() {
+    // Fix 9 regression: 6 distinct rows (0..=5) observed in a single frame.
+    // Rows 0..=4 each have 1 matched observation; row 5 (the 6th distinct row!) has 3 matched
+    // observations placed AFTER rows 0..=4 so any 4-row cap would drop row 5.
+    let mut slots = Vec::new();
+    let mut sid = 1u64;
+    for r in 0..5u32 {
+        slots.push(PlantingSlot {
+            slot_id: sid,
+            row_id: r,
+            slot_index: 0,
+            x_m: 1.0 + r as f64 * 1.5,
+            y_m: 0.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        });
+        sid += 1;
+    }
+    for k in 0..3u32 {
+        slots.push(PlantingSlot {
+            slot_id: sid,
+            row_id: 5,
+            slot_index: k,
+            x_m: 9.0 + k as f64 * 1.5,
+            y_m: 0.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        });
+        sid += 1;
+    }
+
+    let obs: Vec<LocalTrunkObs> = slots
+        .iter()
+        .map(|s| LocalTrunkObs {
+            x_m: s.x_m,
+            y_m: s.y_m,
+            caliper_m: 0.09,
+            confidence: 1.0,
+        })
+        .collect();
+
+    // Test both DilatedDense grid (SIMD/scalar) AND Hashed grid fallback!
+    let mut filter_dense = SeeTreeFilter::new(
+        &slots,
+        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        32,
+        0x6666,
+    )
+    .unwrap();
+    let est_dense = filter_dense.update(&obs);
+    assert_eq!(
+        est_dense.matched_row_id,
+        Some(5),
+        "dense grid dropped 6th distinct row vote"
+    );
+
+    // Force Hashed grid by adding one distant slot 3000 m away.
+    let mut hashed_slots = slots.clone();
+    hashed_slots.push(PlantingSlot {
+        slot_id: 9999,
+        row_id: 99,
+        slot_index: 0,
+        x_m: 3000.0,
+        y_m: 3000.0,
+        prior_caliper_m: 0.09,
+        flags: 0,
+    });
+    let mut filter_hashed = SeeTreeFilter::new(
+        &hashed_slots,
+        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        32,
+        0x6667,
+    )
+    .unwrap();
+    let est_hashed = filter_hashed.update(&obs);
+    assert_eq!(
+        est_hashed.matched_row_id,
+        Some(5),
+        "hashed grid dropped 6th distinct row vote"
+    );
+}
+
+#[test]
+fn seetree_row_id_u32_max_does_not_collide_with_no_row() {
+    // Fix 10 regression: valid row_id = u32::MAX must never collide with internal NO_ROW sentinel.
+    let slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: u32::MAX,
+            slot_index: 0,
+            x_m: 1.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: u32::MAX,
+            slot_index: 1,
+            x_m: 2.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 3,
+            row_id: 42,
+            slot_index: 0,
+            x_m: 1.0,
+            y_m: 5.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+    ];
+    let obs = [
+        LocalTrunkObs {
+            x_m: 1.0,
+            y_m: 0.0,
+            caliper_m: 0.09,
+            confidence: 1.0,
+        },
+        LocalTrunkObs {
+            x_m: 2.0,
+            y_m: 0.0,
+            caliper_m: 0.09,
+            confidence: 1.0,
+        },
+    ];
+
+    let mut filter = SeeTreeFilter::new(
+        &slots,
+        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        32,
+        0xFFFF,
+    )
+    .unwrap();
+    let est = filter.update(&obs);
+    assert_eq!(est.matched_row_id, Some(u32::MAX));
+}
+
+#[test]
+fn seetree_zero_confidence_skipped_and_never_outweighs_low_positive_confidence() {
+    // Fix 12 regression: confidence == 0.0 must be treated as zero weight (skipped), NOT 1.0!
+    // Symmetric setup around x = 0.0:
+    // - Slot 1 (row 1) at x = -2.0 (caliper 0.05) supported by obs1 at local x = -1.0, conf = 0.0
+    //   (pulls toward x = -1.0 if not skipped).
+    // - Slot 2 (row 2) at x = +2.0 (caliper 0.14) supported by obs2 at local x = +1.0, conf = 0.001
+    //   (pulls toward x = +1.0 with clamped positive weight 0.2).
+    // Without Fix 12, conf=0.0 got weight 1.0 (5x stronger than 0.2) and pulled to x = -1.0 (row 1).
+    // With Fix 12, conf=0.0 is skipped and conf=0.001 pulls cleanly to x = +1.0 (row 2)!
+    let slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 1,
+            slot_index: 0,
+            x_m: -2.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.05,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 2,
+            slot_index: 0,
+            x_m: 2.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.14,
+            flags: 0,
+        },
+    ];
+
+    // 1. Sole confidence = 0.0 observation must be ignored completely (no row lock).
+    let mut f_zero = SeeTreeFilter::new(
+        &slots,
+        Pose2D { x_m: -2.0, y_m: 0.0, theta_rad: 0.0 },
+        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        16,
+        0x1010,
+    )
+    .unwrap();
+    let est_zero = f_zero.update(&[LocalTrunkObs {
+        x_m: 0.0,
+        y_m: 0.0,
+        caliper_m: 0.05,
+        confidence: 0.0,
+    }]);
+    assert_eq!(est_zero.matched_row_id, None, "confidence=0.0 must be skipped");
+
+    // 2. confidence = 0.0 must NEVER outweigh confidence = 0.001.
+    let mut f_cmp = SeeTreeFilter::new(
+        &slots,
+        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        PoseStd { x_m: 1.0, y_m: 0.0, theta_rad: 0.0 },
+        256,
+        0x2020,
+    )
+    .unwrap();
+    let obs = [
+        LocalTrunkObs {
+            x_m: -1.0,
+            y_m: 0.0,
+            caliper_m: 0.05,
+            confidence: 0.0,
+        },
+        LocalTrunkObs {
+            x_m: 1.0,
+            y_m: 0.0,
+            caliper_m: 0.14,
+            confidence: 0.001,
+        },
+    ];
+    let mut est = f_cmp.estimate();
+    for _ in 0..8 {
+        est = f_cmp.update(&obs);
+    }
+    assert!(
+        est.pose.x_m > 0.7,
+        "confidence=0.001 must pull pose toward x=+1.0 (not outweighed by conf=0.0): x={}",
+        est.pose.x_m
+    );
+    assert_eq!(est.matched_row_id, Some(2));
+
+    // 3. NaN confidence (= unavailable) still uses default weight 1.0.
+    let mut f_nan = SeeTreeFilter::new(
+        &slots,
+        Pose2D { x_m: -2.0, y_m: 0.0, theta_rad: 0.0 },
+        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        16,
+        0x3030,
+    )
+    .unwrap();
+    let est_nan = f_nan.update(&[LocalTrunkObs {
+        x_m: 0.0,
+        y_m: 0.0,
+        caliper_m: 0.05,
+        confidence: f32::NAN,
+    }]);
+    assert_eq!(est_nan.matched_row_id, Some(1));
+
+    // 4. Tiny SeeTreeConfig sigma (< 1e-12) rejected cleanly (Fix 11).
+    let tiny_sigma = SeeTreeConfig {
+        sigma_pos_m: 1e-50,
+        ..SeeTreeConfig::default()
+    };
+    assert_eq!(
+        SeeTreeFilter::with_config(
+            &slots,
+            Pose2D::default(),
+            PoseStd::default(),
+            16,
+            1,
+            tiny_sigma
+        )
+        .unwrap_err(),
+        AlignError::InvalidConfig
+    );
+}

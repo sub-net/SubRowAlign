@@ -82,13 +82,23 @@ fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a s
 }
 
 fn parse_f64(val: &str, flag: &str) -> Result<f64, String> {
-    val.parse::<f64>()
-        .map_err(|_| format!("invalid float for {flag}: {val}"))
+    let v = val
+        .parse::<f64>()
+        .map_err(|_| format!("invalid float for {flag}: {val}"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite float for {flag}: {val}"));
+    }
+    Ok(v)
 }
 
 fn parse_f32(val: &str, flag: &str) -> Result<f32, String> {
-    val.parse::<f32>()
-        .map_err(|_| format!("invalid float for {flag}: {val}"))
+    let v = val
+        .parse::<f32>()
+        .map_err(|_| format!("invalid float for {flag}: {val}"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite float for {flag}: {val}"));
+    }
+    Ok(v)
 }
 
 fn parse_u32(val: &str, flag: &str) -> Result<u32, String> {
@@ -159,9 +169,7 @@ fn cmd_simulate(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if params.rows == 0 || params.slots_per_row < 2 {
-        return Err("simulate requires --rows >= 1 and --slots-per-row >= 2".into());
-    }
+    params.validate()?;
     let dataset = generate_dataset(&params);
     write_json(out_path.as_deref(), &dataset)
 }
@@ -224,26 +232,33 @@ fn cmd_align(args: &[String]) -> Result<(), String> {
     let input: AlignInput =
         serde_json::from_str(&raw).map_err(|e| format!("parse {in_path}: {e}"))?;
 
+    let output = align_input(input, filter_row, spacing_override)?;
+    write_json(out_path.as_deref(), &output)
+}
+
+fn align_input(
+    input: AlignInput,
+    filter_row: Option<u32>,
+    spacing_override: Option<f64>,
+) -> Result<AlignOutput, String> {
     let mut cfg = input.config.unwrap_or_default();
     if let Some(sp) = spacing_override {
         cfg.nominal_spacing_m = sp;
     }
 
-    // Group slots by row_id.
+    // Group ALL catalog slots by row_id first so multi-row detection partitioning
+    // uses the full catalog before filtering output to `--row ID`.
     let mut by_row: BTreeMap<u32, Vec<PlantingSlot>> = BTreeMap::new();
     for slot in input.slots {
-        if let Some(target) = filter_row {
-            if slot.row_id != target {
-                continue;
-            }
-        }
         by_row.entry(slot.row_id).or_default().push(slot);
     }
-    if by_row.is_empty() {
+    if by_row.is_empty()
+        || filter_row.is_some_and(|target| !by_row.contains_key(&target))
+    {
         return Err("no matching planting slots found in input".into());
     }
 
-    // Partition detections to nearest row if multiple rows exist.
+    // Partition detections to nearest catalog row if multiple rows exist.
     let row_list: Vec<(u32, Vec<PlantingSlot>)> = by_row.into_iter().collect();
     let mut dets_per_row: Vec<Vec<TrunkDetection>> = vec![Vec::new(); row_list.len()];
     if row_list.len() == 1 {
@@ -271,10 +286,15 @@ fn cmd_align(args: &[String]) -> Result<(), String> {
     let mut all_assignments = Vec::new();
     let mut all_missing = Vec::new();
     let mut all_unmatched = Vec::new();
-    let mut row_summaries = Vec::with_capacity(row_list.len());
+    let mut row_summaries = Vec::new();
 
     let mut ws = RowAlignWorkspace::new();
     for ((row_id, mut r_slots), r_dets) in row_list.into_iter().zip(dets_per_row) {
+        if let Some(target) = filter_row {
+            if row_id != target {
+                continue;
+            }
+        }
         r_slots.sort_by_key(|s| s.slot_index);
         let res = align_row_with_scratch(&r_slots, &r_dets, &cfg, &mut ws)
             .map_err(|e| format!("align_row failed for row {row_id}: {e}"))?;
@@ -301,7 +321,7 @@ fn cmd_align(args: &[String]) -> Result<(), String> {
         / n_rows;
     let mean_inlier = row_summaries.iter().map(|r| r.inlier_ratio).sum::<f32>() / n_rows;
 
-    let output = AlignOutput {
+    Ok(AlignOutput {
         assignments: all_assignments,
         missing_slot_ids: all_missing,
         unmatched_detection_ids: all_unmatched,
@@ -309,8 +329,7 @@ fn cmd_align(args: &[String]) -> Result<(), String> {
         row_heading_residual_rad: mean_heading,
         inlier_ratio: mean_inlier,
         rows: row_summaries,
-    };
-    write_json(out_path.as_deref(), &output)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -614,4 +633,80 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Err("benchmark exceeded CI latency gates".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_row_filter_partitions_all_rows_before_filtering() {
+        let params = SimParams {
+            seed: 123,
+            rows: 3,
+            slots_per_row: 30,
+            spacing_m: 1.0,
+            row_spacing_m: 3.5,
+            missing_rate: 0.0,
+            force_three_tree_gaps: false,
+            spurious_rate: 0.0,
+            gnss_bias_m: 0.4,
+            jitter_m: 0.04,
+            heading_skew_deg: 0.0,
+            replant_count: 0,
+            replant_drop_ratio: 0.0,
+        };
+        let ds = generate_dataset(&params);
+        let input = AlignInput {
+            slots: ds.slots.clone(),
+            detections: ds.detections.clone(),
+            config: Some(AlignConfig {
+                nominal_spacing_m: 1.0,
+                ..AlignConfig::default()
+            }),
+        };
+
+        let out = align_input(input, Some(1), None).expect("align --row 1");
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.rows[0].row_id, 1);
+        assert_eq!(out.assignments.len(), 30);
+        // Other rows' detections must NOT be forwarded into row 1 as unmatched detections.
+        assert_eq!(out.unmatched_detection_ids.len(), 0);
+        assert_eq!(out.missing_slot_ids.len(), 0);
+
+        // Non-existent row returns a clean error.
+        let missing_row_input = AlignInput {
+            slots: ds.slots,
+            detections: ds.detections,
+            config: None,
+        };
+        assert!(align_input(missing_row_input, Some(99), None).is_err());
+    }
+
+    #[test]
+    fn simulate_rejects_negative_and_non_finite_parameters() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(cmd_simulate(&s(&["--jitter", "-0.1"])).is_err());
+        assert!(cmd_simulate(&s(&["--spacing", "-1.0"])).is_err());
+        assert!(cmd_simulate(&s(&["--spacing", "0"])).is_err());
+        assert!(cmd_simulate(&s(&["--row-spacing", "-3.0"])).is_err());
+        assert!(cmd_simulate(&s(&["--gnss-bias", "-0.5"])).is_err());
+        assert!(cmd_simulate(&s(&["--jitter", "NaN"])).is_err());
+        assert!(cmd_simulate(&s(&["--spacing", "inf"])).is_err());
+        assert!(cmd_simulate(&s(&["--replant-drop", "NaN"])).is_err());
+        assert!(cmd_simulate(&s(&["--missing-rate", "1.5"])).is_err());
+        assert!(cmd_simulate(&s(&["--spurious-rate", "-0.1"])).is_err());
+
+        // Zero jitter is valid and must not panic.
+        let ok_params = SimParams {
+            jitter_m: 0.0,
+            gnss_bias_m: 0.0,
+            rows: 1,
+            slots_per_row: 10,
+            ..SimParams::default()
+        };
+        ok_params.validate().expect("zero jitter valid");
+        let ds = generate_dataset(&ok_params);
+        assert_eq!(ds.slots.len(), 10);
+    }
 }

@@ -45,11 +45,13 @@ pub(crate) struct DtwScratch {
     pref_e: Vec<u32>,
     slot_top2: Vec<(f64, u32, f64)>,
     chosen_edges: Vec<u32>,
+    cross_best: Vec<f64>,
 }
 
 impl DtwScratch {
     pub(crate) fn with_capacity(slots_cap: usize, dets_cap: usize) -> Self {
         let edge_cap = dets_cap.saturating_mul(2);
+        let chosen_cap = dets_cap.min(slots_cap);
         Self {
             edges: Vec::with_capacity(edge_cap),
             det_offsets: Vec::with_capacity(dets_cap + 1),
@@ -61,9 +63,34 @@ impl DtwScratch {
             pref_v: Vec::with_capacity(slots_cap),
             pref_e: Vec::with_capacity(slots_cap),
             slot_top2: Vec::with_capacity(slots_cap),
-            chosen_edges: Vec::with_capacity(dets_cap.min(slots_cap)),
+            chosen_edges: Vec::with_capacity(chosen_cap),
+            cross_best: Vec::with_capacity(chosen_cap),
         }
     }
+}
+
+#[inline(always)]
+fn bit_max_update(bit: &mut [f64], mut idx: usize, val: f64) {
+    let len = bit.len();
+    while idx < len {
+        if val > bit[idx] {
+            bit[idx] = val;
+        }
+        idx += idx & idx.wrapping_neg();
+    }
+}
+
+#[inline(always)]
+fn bit_max_query(bit: &[f64], mut idx: usize) -> f64 {
+    let mut best = f64::NEG_INFINITY;
+    while idx > 0 {
+        let v = bit[idx];
+        if v > best {
+            best = v;
+        }
+        idx &= idx - 1;
+    }
+    best
 }
 
 #[inline(always)]
@@ -123,14 +150,20 @@ pub(crate) fn align_sequence_with_scratch(
 
     let spur = cfg.spurious_det_cost;
     let inv_cal_sigma = if cfg.caliper_sigma_m > 0.0 {
-        (1.0 / cfg.caliper_sigma_m) as f32
+        let inv = (1.0 / cfg.caliper_sigma_m) as f32;
+        if inv.is_finite() { inv } else { f32::MAX }
     } else {
         0.0
     };
     let inv_spacing_f32 = (1.0 / spacing_m.max(1e-6)) as f32;
     let g_tol_f32 = cfg.graph_edge_tol_m as f32;
     let g_tol2 = g_tol_f32 * g_tol_f32;
-    let g_inv_tol = 1.0_f32 / g_tol_f32;
+    let g_inv_tol = if g_tol_f32 > 0.0 {
+        let inv = 1.0_f32 / g_tol_f32;
+        if inv.is_finite() { inv } else { 0.0_f32 }
+    } else {
+        0.0_f32
+    };
 
     // Build sparse gated match edges sorted by (det_idx, slot_idx) using monotonic two-pointer scan.
     sc.edges.clear();
@@ -175,8 +208,13 @@ pub(crate) fn align_sequence_with_scratch(
             );
             let s_cal = slot_cal[j];
             let cal_pen = if det_cal > 0.0 && s_cal > 0.0 && inv_cal_sigma > 0.0 {
-                let z = abs_f32(det_cal - s_cal) * inv_cal_sigma;
-                (if z < 2.0 { z } else { 2.0 }) as f64
+                let diff = abs_f32(det_cal - s_cal);
+                if diff == 0.0 {
+                    0.0
+                } else {
+                    let z = diff * inv_cal_sigma;
+                    (if z < 2.0 { z } else { 2.0 }) as f64
+                }
             } else {
                 0.0
             };
@@ -375,6 +413,110 @@ pub(crate) fn align_sequence_with_scratch(
             cur = sc.prev_edge[cur as usize];
         }
         sc.chosen_edges.reverse();
+
+        // Compute exact best full-chain gain over mutually exclusive crossing edges
+        // (`i' < di && j' > sj` or `i' > di && j' < sj`) for each chosen edge so second-best
+        // DP margins are never overstated. Skips BIT sweeps entirely when no edge crosses.
+        let chosen_len_inner = sc.chosen_edges.len();
+        if sc.cross_best.len() < chosen_len_inner {
+            sc.cross_best.resize(chosen_len_inner, f64::NEG_INFINITY);
+        }
+        sc.cross_best[..chosen_len_inner].fill(f64::NEG_INFINITY);
+
+        if chosen_len_inner > 0 {
+            let mut any_ul = false;
+            let mut any_lr = false;
+            let mut k_pos = 0usize;
+            for i in 0..m {
+                while k_pos < chosen_len_inner
+                    && (sc.edges[sc.chosen_edges[k_pos] as usize].det_idx as usize) < i
+                {
+                    k_pos += 1;
+                }
+                let start = sc.det_offsets[i] as usize;
+                let end = sc.det_offsets[i + 1] as usize;
+                if start == end {
+                    continue;
+                }
+                let next_k = if k_pos < chosen_len_inner
+                    && (sc.edges[sc.chosen_edges[k_pos] as usize].det_idx as usize) == i
+                {
+                    k_pos + 1
+                } else {
+                    k_pos
+                };
+                if next_k < chosen_len_inner {
+                    let min_s_after = sc.edges[sc.chosen_edges[next_k] as usize].slot_idx;
+                    if sc.edges[end - 1].slot_idx > min_s_after {
+                        any_ul = true;
+                    }
+                }
+                if k_pos > 0 {
+                    let max_s_before = sc.edges[sc.chosen_edges[k_pos - 1] as usize].slot_idx;
+                    if sc.edges[start].slot_idx < max_s_before {
+                        any_lr = true;
+                    }
+                }
+                if any_ul && any_lr {
+                    break;
+                }
+            }
+
+            if any_ul || any_lr {
+                if sc.slot_best_v.len() < n + 1 {
+                    sc.slot_best_v.resize(n + 1, f64::NEG_INFINITY);
+                }
+                let bit = &mut sc.slot_best_v[..=n];
+
+                if any_ul {
+                    bit.fill(f64::NEG_INFINITY);
+                    let mut det_cursor = 0usize;
+                    for (k, &ce_u32) in sc.chosen_edges.iter().enumerate() {
+                        let ce = sc.edges[ce_u32 as usize];
+                        let dk = ce.det_idx as usize;
+                        let sk = ce.slot_idx as usize;
+                        while det_cursor < dk {
+                            let start = sc.det_offsets[det_cursor] as usize;
+                            let end = sc.det_offsets[det_cursor + 1] as usize;
+                            for e in start..end {
+                                let edge = sc.edges[e];
+                                let cg = sc.f_gain[e] + sc.b_gain[e] - edge.gain;
+                                bit_max_update(bit, n - edge.slot_idx as usize, cg);
+                            }
+                            det_cursor += 1;
+                        }
+                        let ul_best = bit_max_query(bit, n - 1 - sk);
+                        if ul_best > sc.cross_best[k] {
+                            sc.cross_best[k] = ul_best;
+                        }
+                    }
+                }
+
+                if any_lr {
+                    bit.fill(f64::NEG_INFINITY);
+                    let mut det_cursor = m;
+                    for (k, &ce_u32) in sc.chosen_edges.iter().enumerate().rev() {
+                        let ce = sc.edges[ce_u32 as usize];
+                        let dk = ce.det_idx as usize;
+                        let sk = ce.slot_idx as usize;
+                        while det_cursor > dk + 1 {
+                            det_cursor -= 1;
+                            let start = sc.det_offsets[det_cursor] as usize;
+                            let end = sc.det_offsets[det_cursor + 1] as usize;
+                            for e in start..end {
+                                let edge = sc.edges[e];
+                                let cg = sc.f_gain[e] + sc.b_gain[e] - edge.gain;
+                                bit_max_update(bit, edge.slot_idx as usize + 1, cg);
+                            }
+                        }
+                        let lr_best = bit_max_query(bit, sk);
+                        if lr_best > sc.cross_best[k] {
+                            sc.cross_best[k] = lr_best;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let chosen_len = sc.chosen_edges.len();
@@ -392,7 +534,7 @@ pub(crate) fn align_sequence_with_scratch(
     let mut next_expected_slot = 0usize;
     let mut next_expected_det = 0usize;
 
-    for &e_u32 in &sc.chosen_edges {
+    for (chosen_k, &e_u32) in sc.chosen_edges.iter().enumerate() {
         let e_idx = e_u32 as usize;
         let edge = sc.edges[e_idx];
         let di = edge.det_idx as usize;
@@ -476,6 +618,11 @@ pub(crate) fn align_sequence_with_scratch(
                 best_alt_gain = alt_slot_g;
             }
 
+            let cross_g = sc.cross_best[chosen_k];
+            if cross_g > best_alt_gain {
+                best_alt_gain = cross_g;
+            }
+
             (opt_gain - best_alt_gain).max(0.0)
         };
         let dp_margin_m = if inv_weight_along > 0.0 {
@@ -531,5 +678,288 @@ pub(crate) fn align_sequence_with_scratch(
         assignments,
         missing_slot_ids,
         unmatched_detection_ids,
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::types::{PlantingSlot, TrunkDetection};
+
+    fn brute_force_best_gain_without(edges: &[MatchEdge], banned: Option<usize>) -> f64 {
+        let mut dp = alloc::vec![0.0_f64; edges.len()];
+        let mut best = 0.0_f64;
+        for (idx, e) in edges.iter().enumerate() {
+            if banned == Some(idx) {
+                continue;
+            }
+            let mut v = e.gain;
+            for (prev_idx, pe) in edges.iter().enumerate().take(idx) {
+                if banned == Some(prev_idx) {
+                    continue;
+                }
+                if pe.det_idx < e.det_idx && pe.slot_idx < e.slot_idx {
+                    let cand = dp[prev_idx] + e.gain;
+                    if cand > v {
+                        v = cand;
+                    }
+                }
+            }
+            dp[idx] = v;
+            if v > best {
+                best = v;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn dtw_crossing_edges_do_not_overstate_second_best_margin() {
+        // 3 slots at s = [0.0, 1.0, 2.0] and 3 detections at s = [0.3, 1.0, 1.7] with wide
+        // max_match_m = 2.0 so crossing edges (0, 2) and (2, 0) exist alongside (0,0)-(1,1)-(2,2).
+        // Make slot 2's caliper match det 0 strongly and slot 0's caliper match det 2 strongly,
+        // while keeping (0,0)-(1,1)-(2,2) narrowly optimal so crossing edge (0,2) or (2,0) is
+        // the true second-best alternative for assigned edge (1, 1)!
+        let slots = [
+            PlantingSlot {
+                slot_id: 10,
+                row_id: 1,
+                slot_index: 0,
+                x_m: 0.0,
+                y_m: 0.0,
+                prior_caliper_m: 0.10,
+                flags: 0,
+            },
+            PlantingSlot {
+                slot_id: 20,
+                row_id: 1,
+                slot_index: 1,
+                x_m: 1.0,
+                y_m: 0.0,
+                prior_caliper_m: 0.10,
+                flags: 0,
+            },
+            PlantingSlot {
+                slot_id: 30,
+                row_id: 1,
+                slot_index: 2,
+                x_m: 2.0,
+                y_m: 0.0,
+                prior_caliper_m: 0.10,
+                flags: 0,
+            },
+        ];
+        let frame = RowFrame::from_slots(&slots).unwrap();
+
+        // Place det 0 at s = 0.92, det 1 at s = 1.0, det 2 at s = 1.08 with huge max_match_m = 2.0:
+        // Optimal chain is (0,0), (1,1), (2,2), while crossing edge (0, 2) (i'=0 < 1, j'=2 > 1)
+        // or (2, 0) (i'=2 > 1, j'=0 < 1) does NOT share any endpoint with (1, 1)!
+        let dets = [
+            AlignedDetection {
+                det: TrunkDetection {
+                    detection_id: 1,
+                    x_m: 0.92,
+                    y_m: 0.0,
+                    caliper_m: 0.10,
+                    confidence: 1.0,
+                },
+                s_m: 0.92,
+                n_m: 0.0,
+            },
+            AlignedDetection {
+                det: TrunkDetection {
+                    detection_id: 2,
+                    x_m: 1.0,
+                    y_m: 0.0,
+                    caliper_m: 0.10,
+                    confidence: 1.0,
+                },
+                s_m: 1.0,
+                n_m: 0.0,
+            },
+            AlignedDetection {
+                det: TrunkDetection {
+                    detection_id: 3,
+                    x_m: 1.08,
+                    y_m: 0.0,
+                    caliper_m: 0.10,
+                    confidence: 1.0,
+                },
+                s_m: 1.08,
+                n_m: 0.0,
+            },
+        ];
+        let cfg = AlignConfig {
+            max_match_m: 2.0,
+            weight_along: 1.0,
+            weight_cross: 0.0,
+            weight_graph: 0.0,
+            weight_caliper: 0.0,
+            gap_slot_cost: 0.65,
+            spurious_det_cost: 0.65,
+            ..AlignConfig::default()
+        };
+        let graph = NeighborhoodGraph::build(&dets, &cfg);
+        let mut sc = DtwScratch::with_capacity(slots.len(), dets.len());
+        let out = align_sequence_with_scratch(&frame, &dets, &graph, &cfg, 1.0, &mut sc);
+
+        // Verify exact match against brute-force edge-exclusion DP for every chosen edge!
+        let opt_gain_bf = brute_force_best_gain_without(&sc.edges, None);
+        assert_eq!(out.assignments.len(), sc.chosen_edges.len());
+        for (k, &ce_u32) in sc.chosen_edges.iter().enumerate() {
+            let ce = ce_u32 as usize;
+            let alt_bf = brute_force_best_gain_without(&sc.edges, Some(ce));
+            let expected_delta = (opt_gain_bf - alt_bf).max(0.0);
+            let expected_dp_margin = fast_sqrt_f32((expected_delta / cfg.weight_along) as f32);
+
+            // Recompute what our sparse DP produced for `dp_delta` (check `cross_best` too).
+            let mut sparse_alt = opt_gain_bf - sc.edges[ce].gain;
+            let di = sc.edges[ce].det_idx as usize;
+            let sj = sc.edges[ce].slot_idx as usize;
+            for alt_e in (sc.det_offsets[di] as usize)..(sc.det_offsets[di + 1] as usize) {
+                if alt_e != ce {
+                    let cg = sc.f_gain[alt_e] + sc.b_gain[alt_e] - sc.edges[alt_e].gain;
+                    if cg > sparse_alt {
+                        sparse_alt = cg;
+                    }
+                }
+            }
+            let (top_g, top_e, sec_g) = sc.slot_top2[sj];
+            let alt_slot = if top_e != ce_u32 { top_g } else { sec_g };
+            if alt_slot > sparse_alt {
+                sparse_alt = alt_slot;
+            }
+            if sc.cross_best[k] > sparse_alt {
+                sparse_alt = sc.cross_best[k];
+            }
+            assert!(
+                (sparse_alt - alt_bf).abs() < 1e-9,
+                "chosen edge {k} ({di}, {sj}): sparse_alt={sparse_alt} vs brute_force={alt_bf}"
+            );
+            assert!(
+                out.assignments[k].margin_to_next_m <= expected_dp_margin + 1e-5,
+                "margin overstated at chosen edge {k}: {} > {}",
+                out.assignments[k].margin_to_next_m,
+                expected_dp_margin
+            );
+        }
+
+        // Pure crossing test where crossing edges (0, 2) and (2, 0) strictly dominate EVERY
+        // same-det, same-slot, and skip alternative for chosen edge (1, 1)!
+        let cross_slots = [
+            PlantingSlot {
+                slot_id: 1,
+                row_id: 1,
+                slot_index: 0,
+                x_m: 0.0,
+                y_m: 0.0,
+                prior_caliper_m: 0.06,
+                flags: 0,
+            },
+            PlantingSlot {
+                slot_id: 2,
+                row_id: 1,
+                slot_index: 1,
+                x_m: 1.0,
+                y_m: 0.0,
+                prior_caliper_m: 0.12,
+                flags: 0,
+            },
+            PlantingSlot {
+                slot_id: 3,
+                row_id: 1,
+                slot_index: 2,
+                x_m: 2.0,
+                y_m: 0.0,
+                prior_caliper_m: 0.18,
+                flags: 0,
+            },
+        ];
+        let cross_frame = RowFrame::from_slots(&cross_slots).unwrap();
+        let cross_dets = [
+            AlignedDetection {
+                det: TrunkDetection {
+                    detection_id: 101,
+                    x_m: 0.85,
+                    y_m: 0.0,
+                    caliper_m: 0.18, // matches slot 2 (crossing edge (0, 2))!
+                    confidence: 1.0,
+                },
+                s_m: 0.85,
+                n_m: 0.0,
+            },
+            AlignedDetection {
+                det: TrunkDetection {
+                    detection_id: 102,
+                    x_m: 1.0,
+                    y_m: 0.0,
+                    caliper_m: 0.12, // matches slot 1
+                    confidence: 1.0,
+                },
+                s_m: 1.0,
+                n_m: 0.0,
+            },
+            AlignedDetection {
+                det: TrunkDetection {
+                    detection_id: 103,
+                    x_m: 1.15,
+                    y_m: 0.0,
+                    caliper_m: 0.06, // matches slot 0 (crossing edge (2, 0))!
+                    confidence: 1.0,
+                },
+                s_m: 1.15,
+                n_m: 0.0,
+            },
+        ];
+        let cfg2 = AlignConfig {
+            max_match_m: 2.0,
+            weight_along: 1.0,
+            weight_cross: 0.0,
+            weight_graph: 0.0,
+            weight_caliper: 1.0,
+            caliper_sigma_m: 0.02,
+            gap_slot_cost: 1.4,
+            spurious_det_cost: 1.4,
+            ..AlignConfig::default()
+        };
+        let graph2 = NeighborhoodGraph::build(&cross_dets, &cfg2);
+        let mut sc2 = DtwScratch::with_capacity(3, 3);
+        let out2 = align_sequence_with_scratch(&cross_frame, &cross_dets, &graph2, &cfg2, 1.0, &mut sc2);
+        assert_eq!(out2.assignments.len(), 3);
+        let opt2 = brute_force_best_gain_without(&sc2.edges, None);
+        // For chosen edge (1, 1) at k=1, crossing edge (0,2)/(2,0) has gain 1.4775, strictly
+        // beating all same-det / same-slot / skip alternatives (~0.7775)!
+        assert!(
+            sc2.cross_best[1] > 1.4,
+            "expected crossing edge gain ~1.4775 at k=1, got {}",
+            sc2.cross_best[1]
+        );
+        for (k, &ce_u32) in sc2.chosen_edges.iter().enumerate() {
+            let ce = ce_u32 as usize;
+            let alt_bf = brute_force_best_gain_without(&sc2.edges, Some(ce));
+            let mut sparse_alt = opt2 - sc2.edges[ce].gain;
+            let di = sc2.edges[ce].det_idx as usize;
+            let sj = sc2.edges[ce].slot_idx as usize;
+            for alt_e in (sc2.det_offsets[di] as usize)..(sc2.det_offsets[di + 1] as usize) {
+                if alt_e != ce {
+                    let cg = sc2.f_gain[alt_e] + sc2.b_gain[alt_e] - sc2.edges[alt_e].gain;
+                    if cg > sparse_alt {
+                        sparse_alt = cg;
+                    }
+                }
+            }
+            let (top_g, top_e, sec_g) = sc2.slot_top2[sj];
+            let alt_slot = if top_e != ce_u32 { top_g } else { sec_g };
+            if alt_slot > sparse_alt {
+                sparse_alt = alt_slot;
+            }
+            if sc2.cross_best[k] > sparse_alt {
+                sparse_alt = sc2.cross_best[k];
+            }
+            assert!(
+                (sparse_alt - alt_bf).abs() < 1e-9,
+                "cross chosen edge {k} ({di}, {sj}): sparse_alt={sparse_alt} vs bf={alt_bf}"
+            );
+        }
     }
 }

@@ -58,7 +58,11 @@ impl NeighborhoodGraph {
     /// Rebuilds the k-NN spatial neighborhood graph in place, reusing internal allocations.
     pub(crate) fn rebuild(&mut self, dets: &[AlignedDetection], cfg: &AlignConfig) {
         let m = dets.len();
-        let k = (cfg.graph_knn as usize).max(1);
+        // Cap effective `k` to `min(m - 1, 64)` so huge `graph_knn` values never cause OOM.
+        let k = (cfg.graph_knn as usize)
+            .max(1)
+            .min(m.saturating_sub(1))
+            .min(64);
         let max_edge = cfg.graph_max_edge_m as f32;
         let max_edge2 = max_edge * max_edge;
 
@@ -73,6 +77,13 @@ impl NeighborhoodGraph {
         }
         let ds_arr = &self.det_s;
         let dn_arr = &self.det_n;
+
+        if k == 0 {
+            self.use_fixed4 = true;
+            self.fixed4.clear();
+            self.fixed4.resize(m, Node4::default());
+            return;
+        }
 
         if k <= 4 {
             self.use_fixed4 = true;
@@ -89,7 +100,8 @@ impl NeighborhoodGraph {
                 let mut worst_idx = 0usize;
                 let mut worst_d2 = max_edge2;
 
-                // Two-pointer closest-|ds| merge: exits as soon as both sides exceed `worst_d2`.
+                // Two-pointer closest-|ds| merge: exits as soon as both sides exceed `max_edge`,
+                // or (once full) cannot improve on `worst_d2`. Matches `<= max_edge2` boundary.
                 let mut l = i;
                 let mut r = i + 1;
                 loop {
@@ -98,7 +110,7 @@ impl NeighborhoodGraph {
                     let pick_left = ds_l <= ds_r;
                     let abs_ds = if pick_left { ds_l } else { ds_r };
                     let ds2 = abs_ds * abs_ds;
-                    if abs_ds > max_edge || ds2 >= worst_d2 {
+                    if abs_ds > max_edge || (count == k && ds2 >= worst_d2) {
                         break;
                     }
                     let (ds, dn) = if pick_left {
@@ -149,10 +161,10 @@ impl NeighborhoodGraph {
             return;
         }
 
-        // General path for graph_knn > 4.
+        // General path for graph_knn > 4 (capped at `min(m - 1, 64)`).
         self.use_fixed4 = false;
         self.edges.clear();
-        self.edges.reserve(m * k);
+        self.edges.reserve(m.saturating_mul(k.min(8)));
         self.offsets.clear();
         self.offsets.reserve(m + 1);
         self.offsets.push(0);
@@ -226,7 +238,12 @@ impl NeighborhoodGraph {
     ) -> f64 {
         let tol = cfg.graph_edge_tol_m as f32;
         let tol2 = tol * tol;
-        let inv_tol = 1.0_f32 / tol;
+        let inv_tol = if tol > 0.0 {
+            let inv = 1.0_f32 / tol;
+            if inv.is_finite() { inv } else { 0.0_f32 }
+        } else {
+            0.0_f32
+        };
         let inv_spacing = (1.0 / frame.median_spacing_m().max(1e-6)) as f32;
         self.topology_score_fast(
             det_idx,
@@ -300,7 +317,12 @@ impl NeighborhoodGraph {
             }
             let err2 = best_err_s * best_err_s + dn2;
             if err2 <= tol2 {
-                matched_weight += 1.0 - 0.3 * (fast_sqrt_f32(err2) * inv_tol);
+                let frac = if err2 > 0.0 && inv_tol > 0.0 {
+                    (fast_sqrt_f32(err2) * inv_tol).min(1.0)
+                } else {
+                    0.0
+                };
+                matched_weight += 1.0 - 0.3 * frac;
             }
         }
 

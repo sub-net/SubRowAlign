@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "sub-rowalign-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "sub-rowalign-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libm",
  "serde",
@@ -118,14 +118,14 @@ dependencies = [
 
 [[package]]
 name = "sub-rowalign-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sub-rowalign-core",
 ]
 
 [[package]]
 name = "sub-rowalign-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -44,9 +44,13 @@ impl Rng {
         (-2.0 * u1.ln()).sqrt() * (core::f64::consts::TAU * u2).cos()
     }
 
-    /// Clamped Gaussian noise within `[-limit, limit]`.
+    /// Clamped Gaussian noise within `[-|limit|, |limit|]`.
     pub fn gaussian_clamped(&mut self, std: f64, limit: f64) -> f64 {
-        (self.next_gaussian() * std).clamp(-limit, limit)
+        let lim = limit.abs();
+        if lim == 0.0 || !lim.is_finite() || !std.is_finite() {
+            return 0.0;
+        }
+        (self.next_gaussian() * std.abs()).clamp(-lim, lim)
     }
 }
 
@@ -66,6 +70,40 @@ pub struct SimParams {
     pub heading_skew_deg: f64,
     pub replant_count: usize,
     pub replant_drop_ratio: f32,
+}
+
+impl SimParams {
+    /// Validate simulation parameters before generating a dataset.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rows == 0 || self.slots_per_row < 2 {
+            return Err("simulate requires --rows >= 1 and --slots-per-row >= 2".into());
+        }
+        if !self.spacing_m.is_finite() || self.spacing_m <= 0.0 {
+            return Err("simulate requires finite --spacing > 0".into());
+        }
+        if !self.row_spacing_m.is_finite() || self.row_spacing_m <= 0.0 {
+            return Err("simulate requires finite --row-spacing > 0".into());
+        }
+        if !self.missing_rate.is_finite() || !(0.0..=1.0).contains(&self.missing_rate) {
+            return Err("simulate requires finite --missing-rate in [0.0, 1.0]".into());
+        }
+        if !self.spurious_rate.is_finite() || self.spurious_rate < 0.0 {
+            return Err("simulate requires finite --spurious-rate >= 0".into());
+        }
+        if !self.gnss_bias_m.is_finite() || self.gnss_bias_m < 0.0 {
+            return Err("simulate requires finite --gnss-bias >= 0".into());
+        }
+        if !self.jitter_m.is_finite() || self.jitter_m < 0.0 {
+            return Err("simulate requires finite --jitter >= 0".into());
+        }
+        if !self.heading_skew_deg.is_finite() {
+            return Err("simulate requires finite --heading-skew".into());
+        }
+        if !self.replant_drop_ratio.is_finite() || !(0.0..=1.0).contains(&self.replant_drop_ratio) {
+            return Err("simulate requires finite --replant-drop in [0.0, 1.0]".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for SimParams {

@@ -9,12 +9,19 @@
 
 use alloc::vec::Vec;
 
-use crate::math::{abs_f64 as math_abs_f64, fast_inv_sqrt_f64};
+use crate::math::{abs_f64 as math_abs_f64, fast_inv_sqrt_f64, fast_sqrt_f64};
 use crate::types::{AlignError, PlantingSlot, TrunkDetection};
 
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
     math_abs_f64(x)
+}
+
+#[inline(always)]
+fn copysign_f64(mag: f64, sign: f64) -> f64 {
+    f64::from_bits(
+        (mag.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) | (sign.to_bits() & 0x8000_0000_0000_0000),
+    )
 }
 
 /// Projected row-frame coordinates in metres.
@@ -322,6 +329,10 @@ impl RowFrame {
     }
 
     /// Evaluates squared distance and `(along_track_m, cross_track_m)` on segment `k`.
+    ///
+    /// Preserves tangent extrapolation past the outer row ends (`k == 0 && u < 0` or
+    /// `k == num_segs - 1 && u > seg.len`), while reporting the true signed Euclidean distance
+    /// `copysign(hypot(dx, dy), n_line)` whenever `u` clamps at an interior bend vertex.
     #[inline(always)]
     fn eval_segment(&self, k: usize, x_m: f64, y_m: f64) -> (f64, f64, f64) {
         let num_segs = self.segments.len();
@@ -329,32 +340,42 @@ impl RowFrame {
         let rx = x_m - seg.ax;
         let ry = y_m - seg.ay;
         let u_raw = rx * seg.tx + ry * seg.ty;
-        let u = if num_segs == 1 {
-            u_raw
+        let (u, clamped_interior) = if num_segs == 1 {
+            (u_raw, false)
         } else if k == 0 {
             if u_raw < seg.len {
-                u_raw
+                (u_raw, false)
             } else {
-                seg.len
+                (seg.len, true)
             }
         } else if k == num_segs - 1 {
             if u_raw > 0.0 {
-                u_raw
+                (u_raw, false)
             } else {
-                0.0
+                (0.0, true)
             }
-        } else if u_raw < 0.0 {
-            0.0
-        } else if u_raw > seg.len {
-            seg.len
+        } else if u_raw <= 0.0 {
+            (0.0, true)
+        } else if u_raw >= seg.len {
+            (seg.len, true)
         } else {
-            u_raw
+            (u_raw, false)
         };
 
         let dx = rx - u * seg.tx;
         let dy = ry - u * seg.ty;
         let d2 = dx * dx + dy * dy;
-        let n_val = -seg.ty * rx + seg.tx * ry;
+        let n_line = -seg.ty * rx + seg.tx * ry;
+        let n_val = if clamped_interior {
+            let dist = if d2.is_finite() {
+                fast_sqrt_f64(d2)
+            } else {
+                libm::hypot(dx, dy)
+            };
+            copysign_f64(dist, n_line)
+        } else {
+            n_line
+        };
         (d2, seg.s0 + u, n_val)
     }
 

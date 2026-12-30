@@ -107,6 +107,10 @@ impl RowAlignWorkspace {
     }
 }
 
+/// Minimum positive physical tolerance (metres) accepted in config validation so `f64 -> f32`
+/// conversions never underflow to `0.0f32` or produce `0.0 * inf = NaN`.
+const MIN_POSITIVE_TOL_M: f64 = 1e-12;
+
 /// Validates `AlignConfig` parameters and rejects non-finite or out-of-range values.
 fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
     let finite_checks = [
@@ -139,10 +143,13 @@ fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
 
     if cfg.max_shift_m < 0.0
         || cfg.max_heading_skew_rad < 0.0
-        || cfg.max_cross_track_m <= 0.0
+        || (cfg.nominal_spacing_m > 0.0 && cfg.nominal_spacing_m < MIN_POSITIVE_TOL_M)
+        || (cfg.ransac_inlier_tol_m > 0.0 && cfg.ransac_inlier_tol_m < MIN_POSITIVE_TOL_M)
+        || (cfg.max_match_m > 0.0 && cfg.max_match_m < MIN_POSITIVE_TOL_M)
+        || cfg.max_cross_track_m < MIN_POSITIVE_TOL_M
         || cfg.graph_knn == 0
-        || cfg.graph_max_edge_m <= 0.0
-        || cfg.graph_edge_tol_m <= 0.0
+        || cfg.graph_max_edge_m < MIN_POSITIVE_TOL_M
+        || cfg.graph_edge_tol_m < MIN_POSITIVE_TOL_M
         || cfg.gap_slot_cost < 0.0
         || cfg.expected_empty_gap_cost < 0.0
         || cfg.spurious_det_cost < 0.0
@@ -150,7 +157,7 @@ fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
         || cfg.weight_cross < 0.0
         || cfg.weight_graph < 0.0
         || cfg.weight_caliper < 0.0
-        || cfg.caliper_sigma_m <= 0.0
+        || cfg.caliper_sigma_m < MIN_POSITIVE_TOL_M
         || cfg.ambiguity_margin_m < 0.0
         || !(0.0..=1.0).contains(&cfg.replant_drop_ratio)
     {

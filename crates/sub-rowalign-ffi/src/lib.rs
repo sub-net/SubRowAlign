@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CString};
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
@@ -39,7 +39,7 @@ pub enum SubStatus {
 
 /// Flat C99 planting slot record matching `SubPlantingSlot`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SubPlantingSlot {
     pub slot_id: u64,
     pub row_id: u32,
@@ -48,7 +48,34 @@ pub struct SubPlantingSlot {
     pub y_m: f64,
     pub prior_caliper_m: f32,
     pub flags: u8,
-    pub _reserved: [u8; 3],
+    pub _reserved: [MaybeUninit<u8>; 3],
+}
+
+impl Default for SubPlantingSlot {
+    fn default() -> Self {
+        Self {
+            slot_id: 0,
+            row_id: 0,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.0,
+            flags: 0,
+            _reserved: [MaybeUninit::new(0); 3],
+        }
+    }
+}
+
+impl PartialEq for SubPlantingSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot_id == other.slot_id
+            && self.row_id == other.row_id
+            && self.slot_index == other.slot_index
+            && self.x_m == other.x_m
+            && self.y_m == other.y_m
+            && self.prior_caliper_m == other.prior_caliper_m
+            && self.flags == other.flags
+    }
 }
 
 /// Flat C99 trunk detection record matching `SubTrunkDetection`.
@@ -64,7 +91,7 @@ pub struct SubTrunkDetection {
 
 /// Flat C99 batch alignment configuration matching `SubAlignConfig`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SubAlignConfig {
     pub nominal_spacing_m: f64,
     pub max_shift_m: f64,
@@ -88,12 +115,39 @@ pub struct SubAlignConfig {
     pub graph_knn: u32,
     pub replant_drop_ratio: f32,
     pub enable_se2_ransac: u8,
-    pub _reserved: [u8; 3],
+    pub _reserved: [MaybeUninit<u8>; 3],
+}
+
+impl PartialEq for SubAlignConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.nominal_spacing_m == other.nominal_spacing_m
+            && self.max_shift_m == other.max_shift_m
+            && self.max_heading_skew_rad == other.max_heading_skew_rad
+            && self.ransac_inlier_tol_m == other.ransac_inlier_tol_m
+            && self.max_cross_track_m == other.max_cross_track_m
+            && self.graph_max_edge_m == other.graph_max_edge_m
+            && self.graph_edge_tol_m == other.graph_edge_tol_m
+            && self.max_match_m == other.max_match_m
+            && self.gap_slot_cost == other.gap_slot_cost
+            && self.expected_empty_gap_cost == other.expected_empty_gap_cost
+            && self.spurious_det_cost == other.spurious_det_cost
+            && self.weight_along == other.weight_along
+            && self.weight_cross == other.weight_cross
+            && self.weight_graph == other.weight_graph
+            && self.weight_caliper == other.weight_caliper
+            && self.caliper_sigma_m == other.caliper_sigma_m
+            && self.ambiguity_margin_m == other.ambiguity_margin_m
+            && self.seed == other.seed
+            && self.ransac_iterations == other.ransac_iterations
+            && self.graph_knn == other.graph_knn
+            && self.replant_drop_ratio == other.replant_drop_ratio
+            && self.enable_se2_ransac == other.enable_se2_ransac
+    }
 }
 
 /// Flat C99 assignment record matching `SubAssignment`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SubAssignment {
     pub detection_id: u64,
     pub slot_id: u64,
@@ -103,7 +157,36 @@ pub struct SubAssignment {
     pub row_shift_residual_m: f32,
     pub graph_score: f32,
     pub status: u8,
-    pub _reserved: [u8; 3],
+    pub _reserved: [MaybeUninit<u8>; 3],
+}
+
+impl Default for SubAssignment {
+    fn default() -> Self {
+        Self {
+            detection_id: 0,
+            slot_id: 0,
+            cross_track_m: 0.0,
+            along_track_m: 0.0,
+            margin_to_next_m: 0.0,
+            row_shift_residual_m: 0.0,
+            graph_score: 0.0,
+            status: 0,
+            _reserved: [MaybeUninit::new(0); 3],
+        }
+    }
+}
+
+impl PartialEq for SubAssignment {
+    fn eq(&self, other: &Self) -> bool {
+        self.detection_id == other.detection_id
+            && self.slot_id == other.slot_id
+            && self.cross_track_m == other.cross_track_m
+            && self.along_track_m == other.along_track_m
+            && self.margin_to_next_m == other.margin_to_next_m
+            && self.row_shift_residual_m == other.row_shift_residual_m
+            && self.graph_score == other.graph_score
+            && self.status == other.status
+    }
 }
 
 /// Flat C99 batch alignment result matching `SubRowAlignResult`.
@@ -119,7 +202,7 @@ pub struct SubRowAlignResult {
     pub row_shift_m: f32,
     pub row_heading_residual_rad: f32,
     pub inlier_ratio: f32,
-    pub _reserved: u32,
+    pub _reserved: MaybeUninit<u32>,
 }
 
 impl SubRowAlignResult {
@@ -134,7 +217,7 @@ impl SubRowAlignResult {
             row_shift_m: 0.0,
             row_heading_residual_rad: 0.0,
             inlier_ratio: 0.0,
-            _reserved: 0,
+            _reserved: MaybeUninit::new(0),
         }
     }
 }
@@ -159,13 +242,34 @@ pub struct SubPoseStd {
 
 /// Incremental odometry step matching `SubOdomStep`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SubOdomStep {
     pub ds_m: f64,
     pub dtheta_rad: f64,
     pub dlat_m: f64,
     pub in_headland: u8,
-    pub _reserved: [u8; 7],
+    pub _reserved: [MaybeUninit<u8>; 7],
+}
+
+impl Default for SubOdomStep {
+    fn default() -> Self {
+        Self {
+            ds_m: 0.0,
+            dtheta_rad: 0.0,
+            dlat_m: 0.0,
+            in_headland: 0,
+            _reserved: [MaybeUninit::new(0); 7],
+        }
+    }
+}
+
+impl PartialEq for SubOdomStep {
+    fn eq(&self, other: &Self) -> bool {
+        self.ds_m == other.ds_m
+            && self.dtheta_rad == other.dtheta_rad
+            && self.dlat_m == other.dlat_m
+            && self.in_headland == other.in_headland
+    }
 }
 
 /// Local robot-frame trunk observation matching `SubLocalTrunkObs`.
@@ -180,7 +284,7 @@ pub struct SubLocalTrunkObs {
 
 /// Posterior pose estimate matching `SubPoseEstimate`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SubPoseEstimate {
     pub pose: SubPose2D,
     pub std: SubPoseStd,
@@ -188,7 +292,32 @@ pub struct SubPoseEstimate {
     pub matched_row_id: u32,
     pub has_matched_row_id: u8,
     pub in_headland: u8,
-    pub _reserved: [u8; 2],
+    pub _reserved: [MaybeUninit<u8>; 2],
+}
+
+impl Default for SubPoseEstimate {
+    fn default() -> Self {
+        Self {
+            pose: SubPose2D::default(),
+            std: SubPoseStd::default(),
+            n_eff: 0.0,
+            matched_row_id: 0,
+            has_matched_row_id: 0,
+            in_headland: 0,
+            _reserved: [MaybeUninit::new(0); 2],
+        }
+    }
+}
+
+impl PartialEq for SubPoseEstimate {
+    fn eq(&self, other: &Self) -> bool {
+        self.pose == other.pose
+            && self.std == other.std
+            && self.n_eff == other.n_eff
+            && self.matched_row_id == other.matched_row_id
+            && self.has_matched_row_id == other.has_matched_row_id
+            && self.in_headland == other.in_headland
+    }
 }
 
 /// SeeTree configuration matching `SubSeeTreeConfig`.
@@ -381,7 +510,7 @@ impl From<AlignConfig> for SubAlignConfig {
             graph_knn: c.graph_knn,
             replant_drop_ratio: c.replant_drop_ratio,
             enable_se2_ransac: u8::from(c.enable_se2_ransac),
-            _reserved: [0; 3],
+            _reserved: [MaybeUninit::new(0); 3],
         }
     }
 }
@@ -431,7 +560,7 @@ impl From<Assignment> for SubAssignment {
             row_shift_residual_m: a.row_shift_residual_m,
             graph_score: a.graph_score,
             status,
-            _reserved: [0; 3],
+            _reserved: [MaybeUninit::new(0); 3],
         }
     }
 }
@@ -454,7 +583,7 @@ impl From<RowAlignResult> for SubRowAlignResult {
             row_shift_m: r.row_shift_m,
             row_heading_residual_rad: r.row_heading_residual_rad,
             inlier_ratio: r.inlier_ratio,
-            _reserved: 0,
+            _reserved: MaybeUninit::new(0),
         }
     }
 }
@@ -530,7 +659,7 @@ impl From<PoseEstimate> for SubPoseEstimate {
             matched_row_id: e.matched_row_id.unwrap_or(0),
             has_matched_row_id: u8::from(e.matched_row_id.is_some()),
             in_headland: u8::from(e.in_headland),
-            _reserved: [0; 2],
+            _reserved: [MaybeUninit::new(0); 2],
         }
     }
 }
@@ -569,7 +698,7 @@ impl From<SubSeeTreeConfig> for SeeTreeConfig {
     }
 }
 
-/// Return the static NUL-terminated library version string (e.g. `"0.1.0"`).
+/// Return the static NUL-terminated library version string (e.g. `"0.1.1"`).
 #[no_mangle]
 pub extern "C" fn sub_rowalign_version() -> *const c_char {
     VERSION_CSTR.as_ptr().cast::<c_char>()
@@ -941,4 +1070,140 @@ pub unsafe extern "C" fn sub_seetree_free(filter: *mut SubSeeTreeFilter) {
             }
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of, MaybeUninit};
+
+    #[test]
+    fn ffi_repr_c_layout_parity() {
+        assert_eq!(size_of::<SubPlantingSlot>(), 40);
+        assert_eq!(align_of::<SubPlantingSlot>(), 8);
+        assert_eq!(size_of::<SubTrunkDetection>(), 32);
+        assert_eq!(align_of::<SubTrunkDetection>(), 8);
+        assert_eq!(size_of::<SubAlignConfig>(), 160);
+        assert_eq!(align_of::<SubAlignConfig>(), 8);
+        assert_eq!(size_of::<SubAssignment>(), 40);
+        assert_eq!(align_of::<SubAssignment>(), 8);
+        assert_eq!(size_of::<SubRowAlignResult>(), 6 * size_of::<usize>() + 16);
+        assert_eq!(align_of::<SubRowAlignResult>(), align_of::<usize>());
+        assert_eq!(size_of::<SubPose2D>(), 24);
+        assert_eq!(align_of::<SubPose2D>(), 8);
+        assert_eq!(size_of::<SubPoseStd>(), 24);
+        assert_eq!(align_of::<SubPoseStd>(), 8);
+        assert_eq!(size_of::<SubOdomStep>(), 32);
+        assert_eq!(align_of::<SubOdomStep>(), 8);
+        assert_eq!(size_of::<SubLocalTrunkObs>(), 24);
+        assert_eq!(align_of::<SubLocalTrunkObs>(), 8);
+        assert_eq!(size_of::<SubPoseEstimate>(), 64);
+        assert_eq!(align_of::<SubPoseEstimate>(), 8);
+        assert_eq!(size_of::<SubSeeTreeConfig>(), 80);
+        assert_eq!(align_of::<SubSeeTreeConfig>(), 8);
+    }
+
+    #[test]
+    fn ffi_accepts_uninit_reserved_bytes_and_zeros_outputs() {
+        let slots: Vec<SubPlantingSlot> = (0..8u32)
+            .map(|i| SubPlantingSlot {
+                slot_id: 100 + u64::from(i),
+                row_id: 1,
+                slot_index: i,
+                x_m: f64::from(i),
+                y_m: 0.0,
+                prior_caliper_m: 0.08,
+                flags: 0,
+                _reserved: [MaybeUninit::uninit(); 3],
+            })
+            .collect();
+        let dets: Vec<SubTrunkDetection> = slots
+            .iter()
+            .map(|s| SubTrunkDetection {
+                detection_id: 500 + s.slot_id,
+                x_m: s.x_m + 0.01,
+                y_m: 0.0,
+                caliper_m: 0.08,
+                confidence: 0.95,
+            })
+            .collect();
+
+        // Default config must zero-initialize _reserved.
+        let mut cfg = sub_rowalign_default_config();
+        for byte in cfg._reserved {
+            assert_eq!(unsafe { byte.assume_init() }, 0);
+        }
+        // Calling FFI with uninitialized _reserved on input structs must be UB-free.
+        cfg._reserved = [MaybeUninit::uninit(); 3];
+
+        let mut result = SubRowAlignResult::empty();
+        let status = unsafe {
+            sub_rowalign_align_row(
+                slots.as_ptr(),
+                slots.len(),
+                dets.as_ptr(),
+                dets.len(),
+                &cfg,
+                &mut result,
+            )
+        };
+        assert_eq!(status, SubStatus::Ok);
+        assert_eq!(result.assignments_len, slots.len());
+        assert_eq!(unsafe { result._reserved.assume_init() }, 0);
+        let assignments =
+            unsafe { slice::from_raw_parts(result.assignments, result.assignments_len) };
+        for a in assignments {
+            for byte in a._reserved {
+                assert_eq!(unsafe { byte.assume_init() }, 0);
+            }
+        }
+        unsafe { sub_rowalign_result_free(&mut result) };
+        assert_eq!(unsafe { result._reserved.assume_init() }, 0);
+
+        let filter = unsafe {
+            sub_seetree_new(
+                slots.as_ptr(),
+                slots.len(),
+                SubPose2D {
+                    x_m: 1.0,
+                    y_m: -1.2,
+                    theta_rad: 0.0,
+                },
+                SubPoseStd {
+                    x_m: 0.3,
+                    y_m: 0.2,
+                    theta_rad: 0.05,
+                },
+                64,
+                42,
+            )
+        };
+        assert!(!filter.is_null());
+
+        let odom = SubOdomStep {
+            ds_m: 0.5,
+            dtheta_rad: 0.0,
+            dlat_m: 0.0,
+            in_headland: 0,
+            _reserved: [MaybeUninit::uninit(); 7],
+        };
+        assert_eq!(unsafe { sub_seetree_predict(filter, odom) }, SubStatus::Ok);
+
+        let obs = [SubLocalTrunkObs {
+            x_m: 0.0,
+            y_m: 1.2,
+            caliper_m: 0.08,
+            confidence: 0.95,
+        }];
+        let mut est = MaybeUninit::<SubPoseEstimate>::uninit();
+        assert_eq!(
+            unsafe { sub_seetree_update(filter, obs.as_ptr(), obs.len(), est.as_mut_ptr()) },
+            SubStatus::Ok
+        );
+        let est = unsafe { est.assume_init() };
+        for byte in est._reserved {
+            assert_eq!(unsafe { byte.assume_init() }, 0);
+        }
+        unsafe { sub_seetree_free(filter) };
+    }
 }

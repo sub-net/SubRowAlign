@@ -1,4 +1,5 @@
 use std::ffi::CStr;
+use std::mem::MaybeUninit;
 use std::ptr;
 
 use sub_rowalign::{
@@ -20,7 +21,7 @@ fn sample_slots() -> Vec<SubPlantingSlot> {
             y_m: 0.0,
             prior_caliper_m: 0.08,
             flags: 0,
-            _reserved: [0; 3],
+            _reserved: [MaybeUninit::new(0); 3],
         })
         .collect()
 }
@@ -56,7 +57,7 @@ fn ffi_align_row_roundtrip_and_null_guards() {
         row_shift_m: 0.0,
         row_heading_residual_rad: 0.0,
         inlier_ratio: 0.0,
-        _reserved: 0,
+        _reserved: MaybeUninit::new(0),
     };
 
     // Null guard checks
@@ -178,7 +179,7 @@ fn ffi_seetree_lifecycle_and_errors() {
         dtheta_rad: 0.0,
         dlat_m: 0.0,
         in_headland: 0,
-        _reserved: [0; 7],
+        _reserved: [MaybeUninit::new(0); 7],
     };
     assert_eq!(
         unsafe { sub_seetree_predict(filter, bad_odom) },
@@ -191,7 +192,7 @@ fn ffi_seetree_lifecycle_and_errors() {
         dtheta_rad: 0.0,
         dlat_m: 0.0,
         in_headland: 0,
-        _reserved: [0; 7],
+        _reserved: [MaybeUninit::new(0); 7],
     };
     assert_eq!(unsafe { sub_seetree_predict(filter, odom) }, SubStatus::Ok);
 

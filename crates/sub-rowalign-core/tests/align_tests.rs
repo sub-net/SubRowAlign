@@ -826,3 +826,404 @@ fn torture_curved_row_5gap_18pct_spurious_2_8m_drift_3deg_skew() {
     assert!(agg_prec >= 0.99, "torture agg precision {agg_prec:.4} < 0.99");
     assert!(agg_rec >= 0.99, "torture agg recall {agg_rec:.4} < 0.99");
 }
+
+#[test]
+fn bent_row_clamped_interior_vertex_rejects_corridor_bypass() {
+    // Fix 1 regression: L-shaped bent row (0,0)-(10,0)-(10,10).
+    let slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 1,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 1,
+            slot_index: 1,
+            x_m: 10.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 3,
+            row_id: 1,
+            slot_index: 2,
+            x_m: 10.0,
+            y_m: 10.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+    ];
+    let frame = RowFrame::from_slots(&slots).unwrap();
+
+    // Detection at (15.0, -0.2) is ~5.0 m from the bend vertex (10, 0), NOT 0.2 m!
+    let proj = frame.project(15.0, -0.2).unwrap();
+    let expected_dist = (5.0_f64.powi(2) + 0.2_f64.powi(2)).sqrt();
+    assert!(
+        (proj.cross_track_m.abs() - expected_dist).abs() < 1e-6,
+        "clamped interior vertex must report Euclidean distance ~5.004 m, got {}",
+        proj.cross_track_m
+    );
+    assert!(proj.cross_track_m < 0.0);
+
+    // Outer-end extrapolation must remain preserved past both ends of the row.
+    let before_start = frame.project(-1.5, 0.25).unwrap();
+    assert!((before_start.along_track_m - (-1.5)).abs() < 1e-9);
+    assert!((before_start.cross_track_m - 0.25).abs() < 1e-9);
+    let after_end = frame.project(10.2, 12.5).unwrap();
+    assert!((after_end.along_track_m - 22.5).abs() < 1e-9);
+    assert!((after_end.cross_track_m - (-0.2)).abs() < 1e-9);
+
+    // In align_row with max_cross_track_m = 0.75, (15.0, -0.2) MUST be rejected!
+    let dets = [
+        TrunkDetection {
+            detection_id: 101,
+            x_m: 0.0,
+            y_m: 0.0,
+            caliper_m: 0.09,
+            confidence: 0.95,
+        },
+        TrunkDetection {
+            detection_id: 102,
+            x_m: 10.0,
+            y_m: 0.0,
+            caliper_m: 0.09,
+            confidence: 0.95,
+        },
+        TrunkDetection {
+            detection_id: 103,
+            x_m: 10.0,
+            y_m: 10.0,
+            caliper_m: 0.09,
+            confidence: 0.95,
+        },
+        TrunkDetection {
+            detection_id: 999,
+            x_m: 15.0,
+            y_m: -0.2,
+            caliper_m: 0.09,
+            confidence: 0.95,
+        },
+    ];
+    let cfg = AlignConfig {
+        max_cross_track_m: 0.75,
+        ..AlignConfig::default()
+    };
+    let res = align_row(&slots, &dets, &cfg).expect("L-row alignment succeeds");
+    assert!(
+        res.unmatched_detection_ids.contains(&999),
+        "outlier (15.0, -0.2) must be rejected outside 0.75 m corridor, assignments={:?}",
+        res.assignments
+    );
+    assert_eq!(res.assignments.len(), 3);
+}
+
+#[test]
+fn large_spacing_50m_does_not_panic() {
+    // Fix 4 regression: spacing_m > 40.0 m previously panicked in `.clamp(spacing_m, 40.0)`.
+    let slots = make_straight_row(1, 10, 50.0, 0.0, 0.0, 0.0, 0.12);
+    let skew = 1.5_f64.to_radians();
+    let (s_sk, c_sk) = skew.sin_cos();
+    let mid_x = slots[5].x_m;
+    let dets: Vec<TrunkDetection> = slots
+        .iter()
+        .enumerate()
+        .map(|(k, s)| {
+            let dx = s.x_m - mid_x;
+            TrunkDetection {
+                detection_id: k as u64 + 1,
+                x_m: mid_x + c_sk * dx,
+                y_m: s_sk * dx,
+                caliper_m: 0.12,
+                confidence: 0.95,
+            }
+        })
+        .collect();
+
+    let cfg = AlignConfig {
+        nominal_spacing_m: 50.0,
+        max_shift_m: 10.0,
+        ..AlignConfig::default()
+    };
+    let res = align_row(&slots, &dets, &cfg).expect("50 m spacing row succeeds without panic");
+    assert_eq!(res.assignments.len(), 10);
+
+    // Also test inferred spacing (nominal_spacing_m = 0.0).
+    let cfg_auto = AlignConfig {
+        nominal_spacing_m: 0.0,
+        max_shift_m: 10.0,
+        ..AlignConfig::default()
+    };
+    let res_auto = align_row(&slots, &dets, &cfg_auto).expect("auto 50 m spacing succeeds");
+    assert_eq!(res_auto.assignments.len(), 10);
+}
+
+#[test]
+fn uncapped_graph_knn_u32_max_completes_without_oom() {
+    // Fix 5 regression: graph_knn = u32::MAX must cap effective k and never OOM.
+    let slots = make_straight_row(1, 10, 1.0, 0.0, 0.0, 0.0, 0.09);
+    let dets: Vec<TrunkDetection> = slots
+        .iter()
+        .enumerate()
+        .map(|(k, s)| TrunkDetection {
+            detection_id: k as u64 + 1,
+            x_m: s.x_m + 0.02,
+            y_m: s.y_m,
+            caliper_m: 0.09,
+            confidence: 0.95,
+        })
+        .collect();
+    let cfg = AlignConfig {
+        graph_knn: u32::MAX,
+        ..AlignConfig::default()
+    };
+    let res = align_row(&slots, &dets, &cfg).expect("graph_knn = u32::MAX succeeds");
+    assert_eq!(res.assignments.len(), 10);
+}
+
+#[test]
+fn se2_never_exceeds_max_shift_m() {
+    // Fix 6 regression: even when detections are shifted past `max_shift_m` with heading skew
+    // (on both straight and curved rows), `align_row` must NEVER return `|row_shift_m| > max_shift_m`.
+    let max_shift = 1.0_f64;
+    let cfg = AlignConfig {
+        max_shift_m: max_shift,
+        max_heading_skew_rad: 0.12,
+        enable_se2_ransac: true,
+        ..AlignConfig::default()
+    };
+
+    // Case 1: Straight row, detections shifted by +4.0 m and skewed by 2.5 deg.
+    let slots = make_straight_row(1, 30, 1.0, 0.0, 0.0, 0.0, 0.09);
+    let skew = 2.5_f64.to_radians();
+    let (sk_s, sk_c) = skew.sin_cos();
+    let mid_x = slots[15].x_m;
+    let dets: Vec<TrunkDetection> = slots[5..25]
+        .iter()
+        .enumerate()
+        .map(|(k, s)| {
+            let dx = s.x_m - mid_x - 4.0;
+            TrunkDetection {
+                detection_id: k as u64 + 1,
+                x_m: mid_x + sk_c * dx,
+                y_m: sk_s * dx,
+                caliper_m: 0.09,
+                confidence: 0.95,
+            }
+        })
+        .collect();
+    let res = align_row(&slots, &dets, &cfg).unwrap();
+    assert!(
+        (res.row_shift_m as f64).abs() <= max_shift + 1e-6,
+        "straight row SE(2) violated max_shift_m={max_shift}: got {}",
+        res.row_shift_m
+    );
+
+    // Case 2: Curved row (triggers curved arc alias disambiguation), shifted by -3.0 m.
+    let radius = 60.0_f64;
+    let curved_slots: Vec<PlantingSlot> = (0..40)
+        .map(|k| {
+            let ang = (k as f64) * 1.0 / radius;
+            PlantingSlot {
+                slot_id: 2000 + k as u64,
+                row_id: 2,
+                slot_index: k as u32,
+                x_m: radius * ang.sin(),
+                y_m: radius * (1.0 - ang.cos()),
+                prior_caliper_m: 0.06 + 0.002 * (k as f32),
+                flags: 0,
+            }
+        })
+        .collect();
+    let curved_dets: Vec<TrunkDetection> = (5..35)
+        .map(|k| {
+            let ang = ((k as f64) + 3.0) * 1.0 / radius;
+            TrunkDetection {
+                detection_id: 3000 + k as u64,
+                x_m: radius * ang.sin(),
+                y_m: radius * (1.0 - ang.cos()),
+                caliper_m: curved_slots[k].prior_caliper_m,
+                confidence: 0.95,
+            }
+        })
+        .collect();
+    let res_curved = align_row(&curved_slots, &curved_dets, &cfg).unwrap();
+    assert!(
+        (res_curved.row_shift_m as f64).abs() <= max_shift + 1e-6,
+        "curved row SE(2) violated max_shift_m={max_shift}: got {}",
+        res_curved.row_shift_m
+    );
+}
+
+#[test]
+fn skipped_1d_ransac_is_retried_when_se2_fails() {
+    // Fix 7 regression: 3 in-corridor detections shifted by +2.45 m plus 5 far-away outliers.
+    // `cand_1d_count = 3` out of 8 total (< 60%) skips Part A on the skewed fast path, while
+    // `cand_se2.len() = 3 < 4` causes SE(2) to return `None`. The fallback MUST retry 1D RANSAC
+    // and recover the +2.45 m shift instead of returning 0.0!
+    let mut slots = make_straight_row(1, 20, 1.0, 0.0, 0.0, 0.0, 0.05);
+    for idx in [5usize, 10, 15] {
+        slots[idx].prior_caliper_m = 0.14;
+    }
+    let mut dets = vec![
+        TrunkDetection {
+            detection_id: 1,
+            x_m: 2.55, // true slot 5 (x=5.0), so shift = +2.45 m (0.0 shift has 0 inliers)
+            y_m: 0.02,
+            caliper_m: 0.14,
+            confidence: 0.95,
+        },
+        TrunkDetection {
+            detection_id: 2,
+            x_m: 7.55, // true slot 10 (x=10.0)
+            y_m: -0.02,
+            caliper_m: 0.14,
+            confidence: 0.95,
+        },
+        TrunkDetection {
+            detection_id: 3,
+            x_m: 12.55, // true slot 15 (x=15.0)
+            y_m: 0.01,
+            caliper_m: 0.14,
+            confidence: 0.95,
+        },
+    ];
+    for k in 0..5u64 {
+        dets.push(TrunkDetection {
+            detection_id: 100 + k,
+            x_m: 2.0 + k as f64 * 3.0,
+            y_m: 80.0, // far outside max_raw_n so cand_se2 drops all 5
+            caliper_m: 0.09,
+            confidence: 0.5,
+        });
+    }
+
+    let cfg = AlignConfig {
+        max_shift_m: 3.5,
+        enable_se2_ransac: true,
+        ..AlignConfig::default()
+    };
+    let res = align_row(&slots, &dets, &cfg).expect("1D fallback succeeds");
+    assert!(
+        (res.row_shift_m - 2.45).abs() < 0.05,
+        "expected 1D retry to recover +2.45 m shift, got {}",
+        res.row_shift_m
+    );
+    assert_eq!(res.assignments.len(), 3);
+    assert_eq!(res.assignments[0].slot_id, slots[5].slot_id);
+    assert_eq!(res.assignments[1].slot_id, slots[10].slot_id);
+    assert_eq!(res.assignments[2].slot_id, slots[15].slot_id);
+}
+
+#[test]
+fn tiny_f64_tolerances_never_underflow_to_nan() {
+    // Fix 11 regression: tiny positive f64 tolerances (1e-50) must be rejected cleanly by
+    // `align_row`, and direct calls to `NeighborhoodGraph::topology_score` / `dtw::align_sequence`
+    // must never produce `0 * inf = NaN` or drop exact matches.
+    let slots = make_straight_row(1, 5, 1.0, 0.0, 0.0, 0.0, 0.09);
+    let dets: Vec<TrunkDetection> = slots
+        .iter()
+        .enumerate()
+        .map(|(k, s)| TrunkDetection {
+            detection_id: k as u64 + 1,
+            x_m: s.x_m,
+            y_m: s.y_m,
+            caliper_m: 0.09,
+            confidence: 0.95,
+        })
+        .collect();
+
+    let tiny_graph_tol = AlignConfig {
+        graph_edge_tol_m: 1e-50,
+        ..AlignConfig::default()
+    };
+    assert_eq!(
+        align_row(&slots, &dets, &tiny_graph_tol),
+        Err(AlignError::InvalidConfig)
+    );
+
+    let tiny_cal_sigma = AlignConfig {
+        caliper_sigma_m: 1e-50,
+        ..AlignConfig::default()
+    };
+    assert_eq!(
+        align_row(&slots, &dets, &tiny_cal_sigma),
+        Err(AlignError::InvalidConfig)
+    );
+
+    let tiny_cross = AlignConfig {
+        max_cross_track_m: 1e-50,
+        ..AlignConfig::default()
+    };
+    assert_eq!(
+        align_row(&slots, &dets, &tiny_cross),
+        Err(AlignError::InvalidConfig)
+    );
+
+    // Direct stage calls with graph_edge_tol_m = 1e-50 must stay NaN-free and keep exact matches.
+    let frame = RowFrame::from_slots(&slots).unwrap();
+    let aligned: Vec<sub_rowalign_core::graph::AlignedDetection> = dets
+        .iter()
+        .enumerate()
+        .map(|(k, &det)| sub_rowalign_core::graph::AlignedDetection {
+            det,
+            s_m: k as f64,
+            n_m: 0.0,
+        })
+        .collect();
+    let graph = sub_rowalign_core::graph::NeighborhoodGraph::build(&aligned, &tiny_graph_tol);
+    let score = graph.topology_score(2, 2, &frame, &tiny_graph_tol);
+    assert!(score.is_finite() && (score - 1.0).abs() < 1e-9, "score={score}");
+    let dtw_out =
+        sub_rowalign_core::dtw::align_sequence(&frame, &aligned, &graph, &tiny_graph_tol, 1.0);
+    assert_eq!(dtw_out.assignments.len(), 5);
+    for a in &dtw_out.assignments {
+        assert!(a.graph_score.is_finite() && a.margin_to_next_m.is_finite());
+    }
+}
+
+#[test]
+fn graph_exact_radius_boundary_matches_between_k4_and_k5() {
+    // Fix 13 regression: exact-distance neighbor `d == graph_max_edge_m` must be included by
+    // both the fixed `k <= 4` path and the dynamic `k > 4` path.
+    let slots = make_straight_row(1, 3, 2.0, 0.0, 0.0, 0.0, 0.09);
+    let frame = RowFrame::from_slots(&slots).unwrap();
+    let aligned: Vec<sub_rowalign_core::graph::AlignedDetection> = slots
+        .iter()
+        .enumerate()
+        .map(|(k, s)| sub_rowalign_core::graph::AlignedDetection {
+            det: TrunkDetection {
+                detection_id: k as u64 + 1,
+                x_m: s.x_m,
+                y_m: s.y_m,
+                caliper_m: 0.09,
+                confidence: 1.0,
+            },
+            s_m: k as f64 * 2.0,
+            n_m: 0.0,
+        })
+        .collect();
+
+    let cfg_k4 = AlignConfig {
+        graph_knn: 4,
+        graph_max_edge_m: 2.0,
+        ..AlignConfig::default()
+    };
+    let cfg_k5 = AlignConfig {
+        graph_knn: 5,
+        graph_max_edge_m: 2.0,
+        ..AlignConfig::default()
+    };
+    let g4 = sub_rowalign_core::graph::NeighborhoodGraph::build(&aligned, &cfg_k4);
+    let g5 = sub_rowalign_core::graph::NeighborhoodGraph::build(&aligned, &cfg_k5);
+    // Exact neighbor at d == 2.0 m yields topology_score == 1.0 (not 0.5 for empty edges).
+    let s4 = g4.topology_score(1, 1, &frame, &cfg_k4);
+    let s5 = g5.topology_score(1, 1, &frame, &cfg_k5);
+    assert!((s4 - 1.0).abs() < 1e-9, "k=4 excluded exact boundary: s4={s4}");
+    assert!((s5 - 1.0).abs() < 1e-9, "k=5 boundary mismatch: s5={s5}");
+}

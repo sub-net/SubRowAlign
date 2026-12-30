@@ -1,7 +1,7 @@
 /*
  * SubRowAlign C99 FFI header
  * Copyright (c) 2026 Sub-Net e.U. and SubRowAlign contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.1
  */
 
 #ifndef SUB_ROWALIGN_H
@@ -16,8 +16,8 @@ extern "C" {
 
 #define SUB_ROWALIGN_VERSION_MAJOR 0
 #define SUB_ROWALIGN_VERSION_MINOR 1
-#define SUB_ROWALIGN_VERSION_PATCH 0
-#define SUB_ROWALIGN_VERSION_STRING "0.1.0"
+#define SUB_ROWALIGN_VERSION_PATCH 1
+#define SUB_ROWALIGN_VERSION_STRING "0.1.1"
 
 /* PlantingSlot attribute bitmask flags. */
 #define SUB_ROWALIGN_FLAG_EXPECTED_EMPTY ((uint8_t)1u)
@@ -41,7 +41,11 @@ typedef enum SubStatus {
     SUB_ROWALIGN_ERR_PANIC = -8
 } SubStatus;
 
-/* Surveyed planting slot in a local right-handed metric ENU frame. */
+/*
+ * Surveyed planting slot in a local right-handed metric ENU frame.
+ * Callers should zero-initialize `_reserved` bytes for forward compatibility;
+ * the library safely ignores them on input.
+ */
 typedef struct SubPlantingSlot {
     uint64_t slot_id;
     uint32_t row_id;
@@ -50,7 +54,7 @@ typedef struct SubPlantingSlot {
     double   y_m;
     float    prior_caliper_m; /* NaN or <= 0.0f if unknown */
     uint8_t  flags;           /* SUB_ROWALIGN_FLAG_* bitmask */
-    uint8_t  _reserved[3];
+    uint8_t  _reserved[3];    /* zero-init recommended; safely ignored on input */
 } SubPlantingSlot;
 
 /* Detected stem / trunk landmark in the same local metric ENU frame. */
@@ -86,7 +90,7 @@ typedef struct SubAlignConfig {
     uint32_t graph_knn;
     float    replant_drop_ratio;
     uint8_t  enable_se2_ransac; /* non-zero = enabled */
-    uint8_t  _reserved[3];
+    uint8_t  _reserved[3];      /* zero-init recommended; safely ignored on input, zeroed by default_config() */
 } SubAlignConfig;
 
 /* Single detection-to-slot assignment with residuals and confidence metrics. */
@@ -99,7 +103,7 @@ typedef struct SubAssignment {
     float    row_shift_residual_m;
     float    graph_score;
     uint8_t  status;          /* SUB_ROWALIGN_MATCH_* */
-    uint8_t  _reserved[3];
+    uint8_t  _reserved[3];    /* zero-initialized on output */
 } SubAssignment;
 
 /*
@@ -117,7 +121,7 @@ typedef struct SubRowAlignResult {
     float          row_shift_m;
     float          row_heading_residual_rad;
     float          inlier_ratio;
-    uint32_t       _reserved;
+    uint32_t       _reserved; /* zero-initialized on output */
 } SubRowAlignResult;
 
 /* Planar pose in the local right-handed metric ENU frame. */
@@ -134,13 +138,17 @@ typedef struct SubPoseStd {
     double theta_rad;
 } SubPoseStd;
 
-/* Incremental odometry step for SeeTree particle filter prediction. */
+/*
+ * Incremental odometry step for SeeTree particle filter prediction.
+ * Callers should zero-initialize `_reserved` bytes for forward compatibility;
+ * the library safely ignores them on input.
+ */
 typedef struct SubOdomStep {
     double  ds_m;
     double  dtheta_rad;
     double  dlat_m;
     uint8_t in_headland; /* non-zero while executing an out-of-row headland turn */
-    uint8_t _reserved[7];
+    uint8_t _reserved[7]; /* zero-init recommended; safely ignored on input */
 } SubOdomStep;
 
 /* Trunk observation in the robot frame (+x forward, +y left). */
@@ -159,7 +167,7 @@ typedef struct SubPoseEstimate {
     uint32_t   matched_row_id;
     uint8_t    has_matched_row_id; /* non-zero if matched_row_id is valid */
     uint8_t    in_headland;        /* non-zero if currently in headland */
-    uint8_t    _reserved[2];
+    uint8_t    _reserved[2];       /* zero-initialized on output */
 } SubPoseEstimate;
 
 /* Configuration for SeeTree particle filter. Obtain defaults via sub_seetree_default_config(). */
@@ -185,7 +193,7 @@ typedef struct SubSeeTreeConfig {
  */
 typedef struct SubSeeTreeFilter SubSeeTreeFilter;
 
-/* Return static NUL-terminated library version string (e.g. "0.1.0"). */
+/* Return static NUL-terminated library version string (e.g. "0.1.1"). */
 const char *sub_rowalign_version(void);
 
 /*

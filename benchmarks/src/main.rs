@@ -52,7 +52,7 @@ struct SeeTreeMethodRow {
     converged: usize,
     trials: usize,
     convergence_rate: f64,
-    mean_final_rmse_m: f64,
+    final_rmse_m: f64,
     uturn_retained: usize,
     uturn_trials: usize,
     uturn_rate: f64,
@@ -65,7 +65,7 @@ struct BatchSpeedRow {
     median_ms: f64,
     slots_per_sec: f64,
     batch_f1: f64,
-    speedup_vs_subrowalign: f64,
+    time_ratio_vs_subrowalign: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -447,6 +447,70 @@ fn run_batch_scenario(name: &str, description: &str, dataset: Vec<BatchDatasetRo
         });
     }
 
+    // 1b. SubRowAlign (geom-only, matched gate): caliper stripped, weight_caliper = 0,
+    //     max_cross_track_m = max_match_m = 0.405 m for apples-to-apples comparison
+    //     against geometry-only circular-gate baselines.
+    {
+        let geom_rows: Vec<(Vec<PlantingSlot>, Vec<TrunkDetection>)> = dataset
+            .iter()
+            .map(|row| {
+                let slots = row
+                    .slots
+                    .iter()
+                    .map(|s| PlantingSlot {
+                        prior_caliper_m: f32::NAN,
+                        ..*s
+                    })
+                    .collect();
+                let dets = row
+                    .detections
+                    .iter()
+                    .map(|d| TrunkDetection {
+                        caliper_m: f32::NAN,
+                        ..*d
+                    })
+                    .collect();
+                (slots, dets)
+            })
+            .collect();
+        let geom_cfg = AlignConfig {
+            weight_caliper: 0.0,
+            max_match_m,
+            max_cross_track_m: max_match_m,
+            ..cfg
+        };
+        let t0 = Instant::now();
+        let preds: Vec<(MatchPairs, HashSet<u64>)> = geom_rows
+            .iter()
+            .enumerate()
+            .map(|(idx, (slots, dets))| {
+                let rcfg = AlignConfig {
+                    seed: geom_cfg.seed ^ (idx as u64),
+                    ..geom_cfg
+                };
+                let res = align_row(slots, dets, &rcfg).expect("align_row geom-only");
+                let pairs: MatchPairs = res
+                    .assignments
+                    .iter()
+                    .map(|a| (a.detection_id, a.slot_id))
+                    .collect();
+                (pairs, HashSet::new())
+            })
+            .collect();
+        let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (p, r, f1, cs, _rd, re) = score_method(&dataset, &preds);
+        results.push(ScenarioMethodRow {
+            method: "SubRowAlign (geom-only, matched gate)".to_string(),
+            precision: p,
+            recall: r,
+            f1,
+            cascade_shifts: cs,
+            replants_detected: None,
+            replants_expected: re,
+            runtime_ms,
+        });
+    }
+
     // Helper for geometry-only competing crates.
     let mut eval_baseline = |label: &str, f: fn(&[PlantingSlot], &[TrunkDetection], f64) -> MatchPairs| {
         let t0 = Instant::now();
@@ -746,7 +810,7 @@ fn eval_seetree_variant(
     };
 
     let mut converged = 0usize;
-    let mut rmse_sum = 0.0_f64;
+    let mut sq_err_sum = 0.0_f64;
     let mut total_steps = 0usize;
     let t0 = Instant::now();
 
@@ -776,11 +840,10 @@ fn eval_seetree_variant(
             est
         };
 
-        let err = ((last_est.pose.x_m - tr.final_true_pose.x_m).powi(2)
-            + (last_est.pose.y_m - tr.final_true_pose.y_m).powi(2))
-        .sqrt();
-        rmse_sum += err;
-        if err < 0.20 {
+        let err_sq = (last_est.pose.x_m - tr.final_true_pose.x_m).powi(2)
+            + (last_est.pose.y_m - tr.final_true_pose.y_m).powi(2);
+        sq_err_sum += err_sq;
+        if err_sq.sqrt() < 0.20 {
             converged += 1;
         }
     }
@@ -828,7 +891,7 @@ fn eval_seetree_variant(
         converged,
         trials: conv_trials.len(),
         convergence_rate: (converged as f64) / (conv_trials.len() as f64),
-        mean_final_rmse_m: rmse_sum / (conv_trials.len() as f64),
+        final_rmse_m: (sq_err_sum / (conv_trials.len().max(1) as f64)).sqrt(),
         uturn_retained,
         uturn_trials: uturn_trials.len(),
         uturn_rate: (uturn_retained as f64) / (uturn_trials.len() as f64),
@@ -924,7 +987,7 @@ fn run_batch_speed_18892(rounds: usize) -> Vec<BatchSpeedRow> {
             median_ms,
             slots_per_sec: (total_slots as f64) / (median_ms / 1000.0),
             batch_f1: f1,
-            speedup_vs_subrowalign: 1.0,
+            time_ratio_vs_subrowalign: 1.0,
         });
         median_ms
     };
@@ -977,7 +1040,7 @@ fn run_batch_speed_18892(rounds: usize) -> Vec<BatchSpeedRow> {
             median_ms,
             slots_per_sec: (total_slots as f64) / (median_ms / 1000.0),
             batch_f1: f1,
-            speedup_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
+            time_ratio_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
         });
     }
 
@@ -1019,7 +1082,7 @@ fn run_batch_speed_18892(rounds: usize) -> Vec<BatchSpeedRow> {
             median_ms,
             slots_per_sec: (total_slots as f64) / (median_ms / 1000.0),
             batch_f1: f1,
-            speedup_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
+            time_ratio_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
         });
     }
 
@@ -1053,7 +1116,7 @@ fn run_batch_speed_18892(rounds: usize) -> Vec<BatchSpeedRow> {
             median_ms,
             slots_per_sec: (total_slots as f64) / (median_ms / 1000.0),
             batch_f1: f1,
-            speedup_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
+            time_ratio_vs_subrowalign: median_ms / subrowalign_ms.max(1e-9),
         });
     };
 
@@ -1279,7 +1342,7 @@ fn print_markdown(report: &FullCompareReport) {
     println!(
         "100 trials (+/-2.0 m along, +/-0.5 m cross, +/-10 deg heading, 6 m travel, 1 spurious post/frame) + 10 headland U-turns\n"
     );
-    println!("| Method | Converged (<0.20 m) | Mean RMSE (m) | U-Turn Retention | Mean Step (ms) |");
+    println!("| Method | Converged (<0.20 m) | RMSE (m) | U-Turn Retention | Mean Step (ms) |");
     println!("| --- | ---: | ---: | ---: | ---: |");
     for row in &report.seetree_online {
         println!(
@@ -1288,7 +1351,7 @@ fn print_markdown(report: &FullCompareReport) {
             row.converged,
             row.trials,
             row.convergence_rate * 100.0,
-            row.mean_final_rmse_m,
+            row.final_rmse_m,
             row.uturn_retained,
             row.uturn_trials,
             row.uturn_rate * 100.0,
@@ -1310,7 +1373,7 @@ fn print_markdown(report: &FullCompareReport) {
             row.median_ms,
             row.slots_per_sec,
             row.batch_f1 * 100.0,
-            row.speedup_vs_subrowalign
+            row.time_ratio_vs_subrowalign
         );
     }
     println!();
@@ -1370,7 +1433,7 @@ mod tests {
             gt,
         }];
         let report = run_batch_scenario("smoke_clean", "small clean row", row);
-        assert_eq!(report.results.len(), 7);
+        assert_eq!(report.results.len(), 8);
         for r in &report.results {
             assert!(
                 r.f1 > 0.95,
@@ -1380,7 +1443,9 @@ mod tests {
             );
         }
         assert_eq!(report.results[0].replants_detected, Some(2));
+        assert_eq!(report.results[1].method, "SubRowAlign (geom-only, matched gate)");
         assert_eq!(report.results[1].replants_detected, None);
+        assert_eq!(report.results[2].replants_detected, None);
 
         // Smoke-test all 3 PF variants on a 5-step run.
         let pose = Pose2D {

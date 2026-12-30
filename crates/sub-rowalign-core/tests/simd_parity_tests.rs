@@ -317,3 +317,71 @@ fn seetree_deterministic_convergence_smoke() {
     assert!(err < 0.25, "SeeTree convergence error too large: {err}");
     assert_eq!(est.matched_row_id, Some(1));
 }
+
+#[test]
+fn seetree_pos_only_high_sigma_mixed_hit_miss_regression() {
+    // Regression test for Fix 2 via public SeeTreeFilter API:
+    // sigma_pos_m = 0.25, max_obs_dist_m = 0.60, outlier_nll_floor = 6.0 (nll(0.60) = 2.88 < 6.0).
+    // Position-only observations (caliper_m = NaN) with particles straddling hit/miss boundary
+    // in the same cell must converge cleanly and give exact outlier penalty to missed particles.
+    let slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 10,
+            slot_index: 0,
+            x_m: 2.0,
+            y_m: 0.0,
+            prior_caliper_m: f32::NAN,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 10,
+            slot_index: 1,
+            x_m: 3.0,
+            y_m: 0.0,
+            prior_caliper_m: f32::NAN,
+            flags: 0,
+        },
+    ];
+    let cfg = sub_rowalign_core::SeeTreeConfig {
+        sigma_pos_m: 0.25,
+        max_obs_dist_m: 0.60,
+        outlier_nll_floor: 6.0,
+        ..sub_rowalign_core::SeeTreeConfig::default()
+    };
+    let mut filter = SeeTreeFilter::with_config(
+        &slots,
+        Pose2D {
+            x_m: 0.3,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.5,
+            y_m: 0.2,
+            theta_rad: 0.0,
+        },
+        64,
+        0xBEEF_0002,
+        cfg,
+    )
+    .unwrap();
+    let obs = [
+        LocalTrunkObs {
+            x_m: 2.0,
+            y_m: 0.0,
+            caliper_m: f32::NAN,
+            confidence: 1.0,
+        },
+        LocalTrunkObs {
+            x_m: 3.0,
+            y_m: 0.0,
+            caliper_m: f32::NAN,
+            confidence: 1.0,
+        },
+    ];
+    let est = filter.update(&obs);
+    assert!(est.pose.x_m.is_finite() && est.pose.x_m.abs() < 0.25);
+    assert_eq!(est.matched_row_id, Some(10));
+}

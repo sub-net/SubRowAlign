@@ -508,6 +508,8 @@ fn validate_obs(obs: &[LocalTrunkObs]) -> Result<(), String> {
     for o in obs {
         if !o.x_m.is_finite()
             || !o.y_m.is_finite()
+            || !(o.x_m as f32).is_finite()
+            || !(o.y_m as f32).is_finite()
             || !o.confidence.is_finite()
             || o.caliper_m.is_infinite()
         {
@@ -549,13 +551,12 @@ fn step_particle_filter_inner(input_json: &str) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let mut trajectory = Vec::new();
+    let mut validated_steps: Vec<(Option<OdomStep>, Vec<LocalTrunkObs>)> = Vec::new();
     if !input.steps.is_empty() {
         for step in input.steps {
-            if let Some(odom_js) = step.odom {
-                let odom = OdomStep::from(odom_js);
-                validate_odom(&odom)?;
-                filter.predict(odom);
+            let odom = step.odom.map(OdomStep::from);
+            if let Some(ref o) = odom {
+                validate_odom(o)?;
             }
             let obs: Vec<LocalTrunkObs> = step
                 .observations
@@ -563,14 +564,12 @@ fn step_particle_filter_inner(input_json: &str) -> Result<String, String> {
                 .map(LocalTrunkObs::from)
                 .collect();
             validate_obs(&obs)?;
-            let est = filter.update(&obs);
-            trajectory.push(JsPoseEstimate::from(est));
+            validated_steps.push((odom, obs));
         }
     } else if input.odom.is_some() || input.observations.is_some() {
-        if let Some(odom_js) = input.odom {
-            let odom = OdomStep::from(odom_js);
-            validate_odom(&odom)?;
-            filter.predict(odom);
+        let odom = input.odom.map(OdomStep::from);
+        if let Some(ref o) = odom {
+            validate_odom(o)?;
         }
         let obs: Vec<LocalTrunkObs> = input
             .observations
@@ -579,6 +578,14 @@ fn step_particle_filter_inner(input_json: &str) -> Result<String, String> {
             .map(LocalTrunkObs::from)
             .collect();
         validate_obs(&obs)?;
+        validated_steps.push((odom, obs));
+    }
+
+    let mut trajectory = Vec::with_capacity(validated_steps.len());
+    for (odom, obs) in validated_steps {
+        if let Some(o) = odom {
+            filter.predict(o);
+        }
         let est = filter.update(&obs);
         trajectory.push(JsPoseEstimate::from(est));
     }
@@ -678,10 +685,9 @@ impl WasmSeeTreeFilter {
     fn step_inner(&mut self, step_json: &str) -> Result<String, String> {
         let step: SeeTreeStepPayload =
             serde_json::from_str(step_json).map_err(|e| format!("invalid step JSON: {e}"))?;
-        if let Some(odom_js) = step.odom {
-            let odom = OdomStep::from(odom_js);
-            validate_odom(&odom)?;
-            self.inner.predict(odom);
+        let odom = step.odom.map(OdomStep::from);
+        if let Some(ref o) = odom {
+            validate_odom(o)?;
         }
         let obs: Vec<LocalTrunkObs> = step
             .observations
@@ -689,6 +695,9 @@ impl WasmSeeTreeFilter {
             .map(LocalTrunkObs::from)
             .collect();
         validate_obs(&obs)?;
+        if let Some(o) = odom {
+            self.inner.predict(o);
+        }
         let est = self.inner.update(&obs);
         let out = FilterStepOutput {
             estimate: JsPoseEstimate::from(est),
@@ -872,5 +881,61 @@ mod tests {
         let step_out: serde_json::Value = serde_json::from_str(&step_str).unwrap();
         assert_eq!(step_out["trajectory"].as_array().unwrap().len(), 1);
         assert_eq!(step_out["particles"].as_array().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn wasm_seetree_invalid_obs_does_not_mutate_state() {
+        let init = serde_json::json!({
+            "slots": sample_slots_json(),
+            "init_pose": { "x_m": 1.0, "y_m": -1.2, "theta_rad": 0.0 },
+            "init_std": { "x_m": 0.3, "y_m": 0.2, "theta_rad": 0.05 },
+            "num_particles": 64,
+            "seed": 99
+        });
+        let mut filter = WasmSeeTreeFilter::from_json_inner(&init.to_string()).unwrap();
+        let before_est = filter.estimate_json_inner().unwrap();
+        let before_particles = filter.particles_json_inner().unwrap();
+
+        // Overflowing f32 confidence (1e39 -> f32::INFINITY) must fail before predict mutates state.
+        let bad_conf_step = serde_json::json!({
+            "odom": { "ds_m": 2.5, "dtheta_rad": 0.1, "dlat_m": 0.0, "in_headland": false },
+            "observations": [
+                { "x_m": 0.0, "y_m": 1.2, "caliper_m": 0.08, "confidence": 1e39 }
+            ]
+        });
+        assert!(filter.step_inner(&bad_conf_step.to_string()).is_err());
+        assert_eq!(filter.estimate_json_inner().unwrap(), before_est);
+        assert_eq!(filter.particles_json_inner().unwrap(), before_particles);
+
+        // Overflowing f32 coordinate (1e39 -> f32::INFINITY) must also fail without mutating state.
+        let bad_xy_step = serde_json::json!({
+            "odom": { "ds_m": 2.5, "dtheta_rad": 0.1, "dlat_m": 0.0, "in_headland": false },
+            "observations": [
+                { "x_m": 1e39, "y_m": 1.2, "caliper_m": 0.08, "confidence": 0.9 }
+            ]
+        });
+        assert!(filter.step_inner(&bad_xy_step.to_string()).is_err());
+        assert_eq!(filter.estimate_json_inner().unwrap(), before_est);
+        assert_eq!(filter.particles_json_inner().unwrap(), before_particles);
+
+        // NaN confidence rejected cleanly by validate_obs.
+        assert!(validate_obs(&[LocalTrunkObs {
+            x_m: 0.0,
+            y_m: 1.2,
+            caliper_m: 0.08,
+            confidence: f32::NAN,
+        }])
+        .is_err());
+
+        // Stateless step_particle_filter rejects overflowing confidence cleanly.
+        let bad_stateless = serde_json::json!({
+            "slots": sample_slots_json(),
+            "init_pose": { "x_m": 1.0, "y_m": -1.2, "theta_rad": 0.0 },
+            "init_std": { "x_m": 0.3, "y_m": 0.2, "theta_rad": 0.05 },
+            "num_particles": 64,
+            "seed": 99,
+            "steps": [bad_conf_step]
+        });
+        assert!(step_particle_filter_inner(&bad_stateless.to_string()).is_err());
     }
 }

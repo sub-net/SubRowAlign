@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the three SubRowAlign Debian packages from already-built release artifacts.
 set -euo pipefail
+umask 022
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT=""
@@ -71,8 +72,21 @@ fi
 
 mkdir -p "${OUT}"
 OUT="$(cd "${OUT}" && pwd)"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT}" log -1 --format=%ct 2>/dev/null || date +%s)}"
+if [[ ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+    echo "error: invalid SOURCE_DATE_EPOCH '${SOURCE_DATE_EPOCH}'" >&2
+    exit 2
+fi
+export SOURCE_DATE_EPOCH
 STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
+
+build_deb() {
+    local root="$1"
+    local out_deb="$2"
+    find "${root}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+    dpkg-deb --root-owner-group --build "${root}" "${out_deb}" >/dev/null
+}
 
 size_kb() {
     du -sk --apparent-size --exclude=DEBIAN "$1" | awk '{ print $1 }'
@@ -107,32 +121,18 @@ EOF
 }
 
 write_copyright() {
-    cat > "$1" <<'EOF'
+    {
+        cat <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: SubRowAlign
 Source: https://git.exil.es/algo/SubRowAlign
 
 Files: *
 Copyright: 2026 Sub-Net e.U. and SubRowAlign contributors
-License: MIT
- Permission is hereby granted, free of charge, to any person obtaining a copy
- of this software and associated documentation files (the "Software"), to deal
- in the Software without restriction, including without limitation the rights
- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- copies of the Software, and to permit persons to whom the Software is
- furnished to do so, subject to the following conditions:
- .
- The above copyright notice and this permission notice shall be included in all
- copies or substantial portions of the Software.
- .
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- SOFTWARE.
+License: LicenseRef-MITNC-1.1
 EOF
+        awk '{ if ($0 ~ /^[[:space:]]*$/) print " ."; else print " " $0 }' "${ROOT}/LICENSE"
+    } > "$1"
 }
 
 # CLI
@@ -159,7 +159,7 @@ Description: Orchard and row-crop trunk registration command-line tool
  .
  This package installs /usr/bin/sub-rowalign.
 EOF
-dpkg-deb --root-owner-group --build "${CLI_ROOT}" "${CLI_DEB}" >/dev/null
+build_deb "${CLI_ROOT}" "${CLI_DEB}"
 
 # Runtime library
 LIB_PKG="libsubrowalign${SOMAJOR}"
@@ -189,7 +189,7 @@ Description: SubRowAlign C99 runtime library
  Shared library for gap-tolerant planting-row registration and online
  trunk-width particle filter localization.
 EOF
-dpkg-deb --root-owner-group --build "${LIB_ROOT}" "${LIB_DEB}" >/dev/null
+build_deb "${LIB_ROOT}" "${LIB_DEB}"
 
 # Development files
 DEV_ROOT="${STAGE}/dev"
@@ -224,7 +224,7 @@ Description: SubRowAlign C99 development files
  Header, static library, unversioned shared-library symlink, and pkg-config
  metadata for libsub_rowalign.
 EOF
-dpkg-deb --root-owner-group --build "${DEV_ROOT}" "${DEV_DEB}" >/dev/null
+build_deb "${DEV_ROOT}" "${DEV_DEB}"
 
 (
     cd "${OUT}"

@@ -176,4 +176,4 @@ Run `packaging/build-debs.sh --out-dir dist` after a release build. It creates t
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MITNC-1.1 (`LicenseRef-MITNC-1.1`) — see [LICENSE](LICENSE).

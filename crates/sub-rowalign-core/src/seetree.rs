@@ -39,6 +39,8 @@ const MAX_DILATED_INPUT_SLOTS: usize = 20_000;
 pub(crate) const HUBER_DELTA_F32: f32 = 2.5;
 pub(crate) const HALF_HUBER_DELTA_F32: f32 = 0.5 * HUBER_DELTA_F32;
 pub(crate) const NO_ROW: u32 = u32::MAX;
+/// Minimum positive physical tolerance/sigma (metres) so `f64 -> f32` never underflows to `0.0`.
+const MIN_POSITIVE_TOL_M: f64 = 1e-12;
 
 /// Compact 16-byte cache-friendly catalog planting slot in local `f32` coordinates relative
 /// to `(origin_x, origin_y)` (4 slots per 64-byte L1 cache line).
@@ -48,8 +50,11 @@ pub(crate) struct GridSlot {
     pub(crate) y_rel: f32,
     /// `<= 0.0` if prior caliper is unavailable.
     pub(crate) prior_caliper_m: f32,
-    pub(crate) row_id: u32,
+    /// Dense internal row index into `SpatialGrid::unique_row_ids` (guaranteed `< NO_ROW`).
+    pub(crate) row_idx: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<GridSlot>() == 16);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HashBucket {
@@ -80,6 +85,8 @@ struct SpatialGrid {
     origin_x: f64,
     origin_y: f64,
     inv_cell_m: f32,
+    /// Sorted unique external `row_id`s; `GridSlot::row_idx` indexes into this table.
+    unique_row_ids: Vec<u32>,
     slots: Vec<GridSlot>,
     storage: GridStorage,
 }
@@ -112,8 +119,9 @@ pub(crate) struct MatchParams {
 impl MatchParams {
     #[inline]
     fn from_cfg(cfg: &SeeTreeConfig) -> Self {
-        let max_dist_m = cfg.max_obs_dist_m as f32;
-        let sigma_pos = cfg.sigma_pos_m as f32;
+        let max_dist_m = (cfg.max_obs_dist_m as f32).max(1e-12_f32);
+        let sigma_pos = (cfg.sigma_pos_m as f32).max(1e-12_f32);
+        let sigma_width = (cfg.sigma_width_m as f32).max(1e-12_f32);
         let inv_sigma_pos = 1.0 / sigma_pos;
         let huber_pos = HUBER_DELTA_F32 * sigma_pos;
         Self {
@@ -122,7 +130,7 @@ impl MatchParams {
             inv_sigma_pos,
             inv_sigma_pos2: inv_sigma_pos * inv_sigma_pos,
             huber_pos_sq: huber_pos * huber_pos,
-            inv_sigma_width: 1.0 / (cfg.sigma_width_m as f32),
+            inv_sigma_width: 1.0 / sigma_width,
             outlier_nll_floor: cfg.outlier_nll_floor as f32,
         }
     }
@@ -182,7 +190,7 @@ pub(crate) fn eval_cell_caliper_scalar(
         let nll = nll_pos + nll_w;
         if nll < best_nll {
             best_nll = nll;
-            best_row = slot.row_id;
+            best_row = slot.row_idx;
             best_d2 = d2;
         }
     }
@@ -208,7 +216,7 @@ pub(crate) fn eval_cell_pos_only_scalar(
         let d2 = dx * dx + dy * dy;
         if d2 < best_local_d2 {
             best_local_d2 = d2;
-            found_row = slot.row_id;
+            found_row = slot.row_idx;
         }
     }
 
@@ -236,12 +244,16 @@ impl SpatialGrid {
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         let mut occ_count = 0usize;
+        let mut unique_row_ids: Vec<u32> = Vec::new();
 
         for s in input_slots {
             if has_occupied && s.is_expected_empty() {
                 continue;
             }
             occ_count += 1;
+            if unique_row_ids.last().copied() != Some(s.row_id) {
+                unique_row_ids.push(s.row_id);
+            }
             if s.x_m < min_x {
                 min_x = s.x_m;
             }
@@ -255,6 +267,18 @@ impl SpatialGrid {
                 max_y = s.y_m;
             }
         }
+        unique_row_ids.sort_unstable();
+        unique_row_ids.dedup();
+        let map_row_id = |row_id: u32, cache: &mut Option<(u32, u32)>| -> u32 {
+            if let Some((prev_id, prev_idx)) = *cache {
+                if prev_id == row_id {
+                    return prev_idx;
+                }
+            }
+            let idx = unique_row_ids.binary_search(&row_id).unwrap_or(0) as u32;
+            *cache = Some((row_id, idx));
+            idx
+        };
         if occ_count == 0 || !min_x.is_finite() {
             min_x = 0.0;
             min_y = 0.0;
@@ -282,6 +306,7 @@ impl SpatialGrid {
             let cell_count = total_cells as usize;
 
             let mut local_slots = Vec::with_capacity(occ_count);
+            let mut row_cache: Option<(u32, u32)> = None;
             for s in input_slots {
                 if has_occupied && s.is_expected_empty() {
                     continue;
@@ -294,7 +319,7 @@ impl SpatialGrid {
                     } else {
                         0.0
                     },
-                    row_id: s.row_id,
+                    row_idx: map_row_id(s.row_id, &mut row_cache),
                 });
             }
 
@@ -413,6 +438,7 @@ impl SpatialGrid {
                 origin_x: origin_x_dil,
                 origin_y: origin_y_dil,
                 inv_cell_m: inv_cell_f32,
+                unique_row_ids,
                 slots,
                 storage: GridStorage::DilatedDense { nx, ny, offsets },
             };
@@ -426,6 +452,7 @@ impl SpatialGrid {
         let origin_y = min_y;
 
         let mut tagged: Vec<(i32, i32, GridSlot)> = Vec::with_capacity(occ_count);
+        let mut row_cache: Option<(u32, u32)> = None;
         for s in input_slots {
             if has_occupied && s.is_expected_empty() {
                 continue;
@@ -445,7 +472,7 @@ impl SpatialGrid {
                     } else {
                         0.0
                     },
-                    row_id: s.row_id,
+                    row_idx: map_row_id(s.row_id, &mut row_cache),
                 },
             ));
         }
@@ -479,6 +506,7 @@ impl SpatialGrid {
             origin_x,
             origin_y,
             inv_cell_m: inv_cell_f32,
+            unique_row_ids,
             slots,
             storage: GridStorage::Hashed { mask, buckets },
         }
@@ -547,14 +575,107 @@ fn wrap_angle(mut a: f64) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn wrap_angle_slow(mut a: f64) -> f64 {
-    while a > PI {
-        a -= TAU;
+fn wrap_angle_slow(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a <= -PI {
-        a += TAU;
+    let mut r = libm::remainder(a, TAU);
+    if r <= -PI {
+        r += TAU;
+    } else if r > PI {
+        r -= TAU;
     }
-    a
+    r.clamp(-PI, PI)
+}
+
+/// Records an observation vote for a 3rd+ distinct row on `lane`, using the 2-slot inline
+/// array first and spilling any 5th+ distinct row into the reusable `spill` buffer so no
+/// row identity is ever dropped.
+#[inline(always)]
+pub(crate) fn record_extra_row(
+    lane: u8,
+    rid: u32,
+    d2: f32,
+    extra_rows: &mut [(u32, u16, f32); 2],
+    elen: &mut usize,
+    spill: &mut Vec<(u8, u32, u16, f32)>,
+    any_spill: &mut bool,
+) {
+    for entry in &mut extra_rows[..*elen] {
+        if entry.0 == rid {
+            entry.1 = entry.1.saturating_add(1);
+            entry.2 += d2;
+            return;
+        }
+    }
+    if *elen < extra_rows.len() {
+        extra_rows[*elen] = (rid, 1, d2);
+        *elen += 1;
+        return;
+    }
+    if !*any_spill {
+        spill.clear();
+        *any_spill = true;
+    }
+    for entry in spill.iter_mut() {
+        if entry.0 == lane && entry.1 == rid {
+            entry.2 = entry.2.saturating_add(1);
+            entry.3 += d2;
+            return;
+        }
+    }
+    spill.push((lane, rid, 1, d2));
+}
+
+/// Resolves the dominant `(row_idx, count, d2_sum)` across `r0`, `r1`, inline `extra`, and
+/// any spilled 5th+ distinct rows for `lane`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn resolve_dominant_row(
+    lane: u8,
+    r0: u32,
+    c0: u16,
+    d0: f32,
+    r1: u32,
+    c1: u16,
+    d1: f32,
+    extra: &[(u32, u16, f32)],
+    spill: &[(u8, u32, u16, f32)],
+    any_spill: bool,
+) -> (u32, u16, f32) {
+    let mut dom_row = r0;
+    let mut dom_count = c0;
+    let mut dom_d2 = d0;
+    if r1 != NO_ROW
+        && (c1 > dom_count || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
+    {
+        dom_row = r1;
+        dom_count = c1;
+        dom_d2 = d1;
+    }
+    for &(rid, cnt, d2_sum) in extra {
+        if cnt > dom_count
+            || (cnt == dom_count && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
+        {
+            dom_row = rid;
+            dom_count = cnt;
+            dom_d2 = d2_sum;
+        }
+    }
+    if any_spill {
+        for &(slane, rid, cnt, d2_sum) in spill {
+            if slane == lane
+                && (cnt > dom_count
+                    || (cnt == dom_count
+                        && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row))))
+            {
+                dom_row = rid;
+                dom_count = cnt;
+                dom_d2 = d2_sum;
+            }
+        }
+    }
+    (dom_row, dom_count, dom_d2)
 }
 
 /// Pre-validated observation stored in compact `f32` scratch to avoid per-step allocations.
@@ -570,7 +691,7 @@ pub(crate) struct ValidObs {
 /// Per-row vote accumulator for deterministic `matched_row_id` inference.
 #[derive(Clone, Copy, Debug)]
 struct RowVote {
-    row_id: u32,
+    row_idx: u32,
     weight_sum: f64,
     weighted_d2_sum: f64,
 }
@@ -619,6 +740,7 @@ pub struct SeeTreeFilter {
     particle_d2_sum: Vec<f32>,
     valid_obs: Vec<ValidObs>,
     row_votes: Vec<RowVote>,
+    extra_row_spill: Vec<(u8, u32, u16, f32)>,
 }
 
 impl SeeTreeFilter {
@@ -744,6 +866,7 @@ impl SeeTreeFilter {
             particle_d2_sum: vec![0.0; num_particles],
             valid_obs: Vec::with_capacity(32),
             row_votes: Vec::with_capacity(16),
+            extra_row_spill: Vec::new(),
         })
     }
 
@@ -842,10 +965,15 @@ impl SeeTreeFilter {
             if obs.caliper_m.is_infinite() {
                 continue;
             }
-            let conf_weight = if obs.confidence.is_finite() && obs.confidence > 0.0 {
+            let conf_weight = if obs.confidence.is_finite() {
+                if obs.confidence <= 0.0 {
+                    continue;
+                }
                 obs.confidence.clamp(0.2, 1.0)
-            } else {
+            } else if obs.confidence.is_nan() {
                 1.0
+            } else {
+                continue;
             };
             let has_caliper = obs.has_valid_caliper();
             self.valid_obs.push(ValidObs {
@@ -884,6 +1012,7 @@ impl SeeTreeFilter {
                         &mut self.particle_row,
                         &mut self.particle_matches,
                         &mut self.particle_d2_sum,
+                        &mut self.extra_row_spill,
                     )
                 }
                 #[cfg(not(feature = "simd"))]
@@ -904,6 +1033,7 @@ impl SeeTreeFilter {
                         &mut self.particle_row,
                         &mut self.particle_matches,
                         &mut self.particle_d2_sum,
+                        &mut self.extra_row_spill,
                     )
                 }
             }
@@ -926,6 +1056,7 @@ impl SeeTreeFilter {
                     let mut d1 = 0.0_f32;
                     let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
                     let mut extra_len = 0usize;
+                    let mut any_spill = false;
 
                     for obs in &self.valid_obs {
                         let wx = px + c * obs.x_m - s * obs.y_m;
@@ -957,44 +1088,31 @@ impl SeeTreeFilter {
                                 c1 = 1;
                                 d1 = d2;
                             } else {
-                                let mut found = false;
-                                for entry in &mut extra_rows[..extra_len] {
-                                    if entry.0 == matched_row {
-                                        entry.1 = entry.1.saturating_add(1);
-                                        entry.2 += d2;
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                if !found && extra_len < extra_rows.len() {
-                                    extra_rows[extra_len] = (matched_row, 1, d2);
-                                    extra_len += 1;
-                                }
+                                record_extra_row(
+                                    0,
+                                    matched_row,
+                                    d2,
+                                    &mut extra_rows,
+                                    &mut extra_len,
+                                    &mut self.extra_row_spill,
+                                    &mut any_spill,
+                                );
                             }
                         }
                     }
 
-                    let mut dom_row = r0;
-                    let mut dom_count = c0;
-                    let mut dom_d2 = d0;
-                    if r1 != NO_ROW
-                        && (c1 > dom_count
-                            || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
-                    {
-                        dom_row = r1;
-                        dom_count = c1;
-                        dom_d2 = d1;
-                    }
-                    for &(rid, cnt, d2_sum) in &extra_rows[..extra_len] {
-                        if cnt > dom_count
-                            || (cnt == dom_count
-                                && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
-                        {
-                            dom_row = rid;
-                            dom_count = cnt;
-                            dom_d2 = d2_sum;
-                        }
-                    }
+                    let (dom_row, dom_count, dom_d2) = resolve_dominant_row(
+                        0,
+                        r0,
+                        c0,
+                        d0,
+                        r1,
+                        c1,
+                        d1,
+                        &extra_rows[..extra_len],
+                        &self.extra_row_spill,
+                        any_spill,
+                    );
 
                     self.step_ll_f32[i] = ll;
                     self.particle_row[i] = dom_row;
@@ -1216,7 +1334,7 @@ impl SeeTreeFilter {
             } else {
                 let mut found = false;
                 for rv in &mut self.row_votes {
-                    if rv.row_id == rid {
+                    if rv.row_idx == rid {
                         rv.weight_sum += vote_w;
                         rv.weighted_d2_sum += d2_w;
                         found = true;
@@ -1225,7 +1343,7 @@ impl SeeTreeFilter {
                 }
                 if !found {
                     self.row_votes.push(RowVote {
-                        row_id: rid,
+                        row_idx: rid,
                         weight_sum: vote_w,
                         weighted_d2_sum: d2_w,
                     });
@@ -1238,13 +1356,13 @@ impl SeeTreeFilter {
         }
 
         let mut best = RowVote {
-            row_id: r0,
+            row_idx: r0,
             weight_sum: w0,
             weighted_d2_sum: d0,
         };
         if r1 != NO_ROW {
             let rv = RowVote {
-                row_id: r1,
+                row_idx: r1,
                 weight_sum: w1,
                 weighted_d2_sum: d1,
             };
@@ -1254,7 +1372,7 @@ impl SeeTreeFilter {
             } else if close_tie {
                 let rv_d2 = rv.weighted_d2_sum / rv.weight_sum.max(1e-12);
                 let best_d2 = best.weighted_d2_sum / best.weight_sum.max(1e-12);
-                if rv_d2 < best_d2 || (rv_d2 == best_d2 && rv.row_id < best.row_id) {
+                if rv_d2 < best_d2 || (rv_d2 == best_d2 && rv.row_idx < best.row_idx) {
                     best = rv;
                 }
             }
@@ -1266,20 +1384,21 @@ impl SeeTreeFilter {
             } else if close_tie {
                 let rv_d2 = rv.weighted_d2_sum / rv.weight_sum.max(1e-12);
                 let best_d2 = best.weighted_d2_sum / best.weight_sum.max(1e-12);
-                if rv_d2 < best_d2 || (rv_d2 == best_d2 && rv.row_id < best.row_id) {
+                if rv_d2 < best_d2 || (rv_d2 == best_d2 && rv.row_idx < best.row_idx) {
                     best = rv;
                 }
             }
         }
 
         let winning_share = best.weight_sum / total_vote_w;
+        let winning_row_id = self.grid.unique_row_ids[best.row_idx as usize];
         if self.in_headland {
             if weighted_matches >= 1.75 && winning_share >= 0.45 {
                 self.in_headland = false;
-                self.matched_row_id = Some(best.row_id);
+                self.matched_row_id = Some(winning_row_id);
             }
         } else if weighted_matches >= 0.75 && winning_share >= 0.35 {
-            self.matched_row_id = Some(best.row_id);
+            self.matched_row_id = Some(winning_row_id);
         }
     }
 
@@ -1348,6 +1467,7 @@ fn eval_particles_dilated_scalar_local(
     particle_row: &mut [u32],
     particle_matches: &mut [u16],
     particle_d2_sum: &mut [f32],
+    extra_spill: &mut Vec<(u8, u32, u16, f32)>,
 ) -> (f32, f32) {
     let n = px_rel.len();
     let nx_usize = nx as usize;
@@ -1370,6 +1490,7 @@ fn eval_particles_dilated_scalar_local(
         let mut d1 = 0.0_f32;
         let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
         let mut extra_len = 0usize;
+        let mut any_spill = false;
 
         for obs in obs_slice {
             let wx = px + c * obs.x_m - s * obs.y_m;
@@ -1414,42 +1535,31 @@ fn eval_particles_dilated_scalar_local(
                     c1 = 1;
                     d1 = d2;
                 } else {
-                    let mut found = false;
-                    for entry in &mut extra_rows[..extra_len] {
-                        if entry.0 == matched_row {
-                            entry.1 = entry.1.saturating_add(1);
-                            entry.2 += d2;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found && extra_len < extra_rows.len() {
-                        extra_rows[extra_len] = (matched_row, 1, d2);
-                        extra_len += 1;
-                    }
+                    record_extra_row(
+                        0,
+                        matched_row,
+                        d2,
+                        &mut extra_rows,
+                        &mut extra_len,
+                        extra_spill,
+                        &mut any_spill,
+                    );
                 }
             }
         }
 
-        let mut dom_row = r0;
-        let mut dom_count = c0;
-        let mut dom_d2 = d0;
-        if r1 != NO_ROW
-            && (c1 > dom_count || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
-        {
-            dom_row = r1;
-            dom_count = c1;
-            dom_d2 = d1;
-        }
-        for &(rid, cnt, d2_sum) in &extra_rows[..extra_len] {
-            if cnt > dom_count
-                || (cnt == dom_count && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
-            {
-                dom_row = rid;
-                dom_count = cnt;
-                dom_d2 = d2_sum;
-            }
-        }
+        let (dom_row, dom_count, dom_d2) = resolve_dominant_row(
+            0,
+            r0,
+            c0,
+            d0,
+            r1,
+            c1,
+            d1,
+            &extra_rows[..extra_len],
+            extra_spill,
+            any_spill,
+        );
 
         step_ll[i] = ll;
         particle_row[i] = dom_row;
@@ -1623,13 +1733,13 @@ fn validate_init_inputs(
     if cfg.sigma_s_m < 0.0
         || cfg.sigma_lat_m < 0.0
         || cfg.sigma_theta_rad < 0.0
-        || cfg.sigma_pos_m <= 0.0
-        || cfg.sigma_width_m <= 0.0
-        || cfg.max_obs_dist_m <= 0.0
-        || cfg.outlier_nll_floor <= 0.0
+        || cfg.sigma_pos_m < MIN_POSITIVE_TOL_M
+        || cfg.sigma_width_m < MIN_POSITIVE_TOL_M
+        || cfg.max_obs_dist_m < MIN_POSITIVE_TOL_M
+        || cfg.outlier_nll_floor < MIN_POSITIVE_TOL_M
         || cfg.resample_ratio < 0.0
         || cfg.resample_ratio > 1.0
-        || cfg.grid_cell_m <= 0.0
+        || cfg.grid_cell_m < MIN_POSITIVE_TOL_M
         || cfg.headland_noise_scale < 0.0
     {
         return Err(AlignError::InvalidConfig);

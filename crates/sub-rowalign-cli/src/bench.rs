@@ -213,10 +213,13 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         dtw_ms: (prof_dtw_ns as f64) / 1_000_000.0,
     };
 
-    // 1c. Same 100-row orchard across all available CPU cores via align_rows_parallel.
+    // 1c. Same 100-row orchard across available CPU cores via align_rows_parallel (capped at 20).
     let batch_parallel_threads = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(rows_data.len().div_ceil(4))
+        .clamp(1, 20)
+        .min(rows_data.len());
     let row_refs: Vec<(&[PlantingSlot], &[TrunkDetection])> = rows_data
         .iter()
         .map(|(slots, dets)| (slots.as_slice(), dets.as_slice()))
