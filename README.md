@@ -6,11 +6,11 @@ SubRowAlign is a `#![no_std]` + `alloc` Rust library for orchards and row crops.
 
 ## Crates
 
-- **`sub-rowalign-core`** (`sub_rowalign_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. It runs in pure Rust with `libm` and avoids heavy math or machine-learning crates.
+- **`sub-rowalign-core`** (`sub_rowalign_core`): default `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. It runs in pure Rust with `libm` and avoids heavy math or machine-learning crates. Opt-in `simd` adds AVX2+FMA, SSE4.1, NEON, and WASM SIMD128 kernels isolated in `src/simd.rs` (`active_simd_backend()`). Opt-in `std` adds zero-dependency multi-core `align_rows_parallel()` via `std::thread::scope`.
 
-- **`sub-rowalign-cli`** (`sub-rowalign`): command-line tool for `simulate`, `align`, `localize`, `verify`, and `bench`.
+- **`sub-rowalign-cli`** (`sub-rowalign`): command-line tool for `simulate`, `align`, `localize`, `verify`, and `bench`. It enables `simd` and `std` by default.
 
-- **`sub-rowalign-ffi`** (`libsub_rowalign`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`). It ships `include/sub_rowalign.h`, ELF SONAME `libsub_rowalign.so.0`, and pkg-config metadata.
+- **`sub-rowalign-ffi`** (`libsub_rowalign`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`) with `simd` and `std` enabled. It ships `include/sub_rowalign.h`, ELF SONAME `libsub_rowalign.so.0`, and pkg-config metadata.
 
 - **`sub-rowalign-wasm`** (`sub_rowalign_wasm`): `wasm-bindgen` JSON bindings backed by the `no_std` core for browser debugging.
 
@@ -44,7 +44,7 @@ For each planting row polyline `P_0 .. P_{k-1}` ordered from slot `0` to slot `N
 
 ## Benchmarks
 
-All numbers below come from single-core release builds (`lto = "thin"`, `codegen-units = 1`) on the Linux `x86_64` CI runner at commit `66da7ea`. All methods run on the same seeded datasets.
+All numbers below come from release builds (`lto = "thin"`, `codegen-units = 1`) on the Linux `x86_64` CI runner. SIMD and multi-core numbers come from commit `2d0eb0c` (`simd_backend=avx2+fma`). Scalar reference numbers come from baseline `25075dc` and scalar-tuned `66da7ea`. All methods run on the same seeded datasets.
 
 Reproduce the full suite:
 
@@ -53,26 +53,33 @@ cargo run --locked --release -p sub-rowalign-cli -- bench --check-gates
 cargo run --locked --release --manifest-path benchmarks/Cargo.toml
 ```
 
-### Tuning Gains (`sub-rowalign bench`)
+### Scalar to SIMD to Multi-Core Progression (`sub-rowalign bench`)
 
-| Benchmark | Baseline (`25075dc`) | Tuned (`66da7ea`) | Throughput | Speedup |
-| --- | ---: | ---: | ---: | ---: |
-| Batch (`align_row`, 18,892 slots / 100 rows) | 77.25 ms | 13.96 ms (p95 17.15 ms) | 1,352,937 slots/s | 5.53x |
-| Batch (`RowAlignWorkspace`, 18,892 slots) | 77.25 ms | 13.72 ms (p95 13.85 ms) | 1,377,409 slots/s | 5.63x |
-| Online `SeeTreeFilter` (512p x 8 trunks) | 0.4327 ms/step | 0.1749 ms/step (p95 0.1880 ms) | 5,717 steps/s | 2.47x |
+| Benchmark | Baseline (`25075dc`) | Scalar (`66da7ea`) | SIMD / Multi-Core (`2d0eb0c`, `avx2+fma`) | Throughput | Speedup vs Baseline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Batch (`align_row`, 18,892 slots / 100 rows) | 77.25 ms | 13.96 ms | 12.25 ms (p95 18.44 ms) | 1,542,160 slots/s | 6.31x |
+| Batch (`RowAlignWorkspace`, 18,892 slots) | 77.25 ms | 13.72 ms | 11.33 ms (p95 11.71 ms) | 1,666,857 slots/s | 6.82x |
+| Batch (`align_rows_parallel`, 18,892 slots) | 77.25 ms | - | **3.76 ms** (p95 4.24 ms) | **5,027,542 slots/s** | **20.55x** |
+| Online `SeeTreeFilter` (512p x 8 trunks) | 0.4327 ms/step | 0.1749 ms/step | 0.1178 ms/step (p95 0.1536 ms) | 8,486 steps/s | 3.67x |
+| Online `SeeTreeFilter` (4,096p x 8 trunks) | - | - | 0.7225 ms/step (p95 0.8438 ms) | 1,384 steps/s | - |
+
+Single-core stage profile for the 100-row batch (`2d0eb0c`): `frame=0.57 ms`, `project=0.61 ms`, `ransac=4.54 ms`, `transform=0.87 ms`, `graph=1.03 ms`, `dtw=3.63 ms`.
 
 ### Full-Orchard Batch Speed (18,892 Slots, 100 Rows)
 
 | Method | Median (ms) | Throughput | Batch F1 | Relative Time |
 | --- | ---: | ---: | ---: | ---: |
-| `SubRowAlign (workspace)` | **11.98** | **1,576,828 slots/s** | **100.00%** | **0.97x** |
-| `SubRowAlign` | **12.35** | **1,530,286 slots/s** | **100.00%** | **1.00x** |
-| `nalgebra` SVD-ICP | 12.24 | 1,543,362 slots/s | 20.07% | 0.99x |
-| `dtw_rs` Standard DTW | 23.50 | 803,907 slots/s | 16.74% | 1.90x |
-| `kiddo` ICP | 26.53 | 711,987 slots/s | 20.07% | 2.15x |
-| `pathfinding` Hungarian (shift-comp) | 225.95 | 83,610 slots/s | 17.03% | 18.30x |
-| `pathfinding` Hungarian (raw) | 845.60 | 22,342 slots/s | 0.00% | 68.49x |
-| `kiddo` NN (no alignment) | 3.54 | 5,334,256 slots/s | 0.00% | 0.29x |
+| `SubRowAlign (parallel)` | **3.64** | **5,187,280 slots/s** | **100.00%** | **0.33x** |
+| `SubRowAlign (workspace)` | **10.50** | **1,798,983 slots/s** | **100.00%** | **0.94x** |
+| `SubRowAlign` | **11.13** | **1,697,470 slots/s** | **100.00%** | **1.00x** |
+| `kiddo` NN (no alignment) | 7.12 | 2,651,650 slots/s | 0.00% | 0.64x |
+| `nalgebra` SVD-ICP | 17.44 | 1,083,310 slots/s | 20.07% | 1.57x |
+| `dtw_rs` Standard DTW | 24.69 | 765,045 slots/s | 16.74% | 2.22x |
+| `kiddo` ICP | 36.71 | 514,634 slots/s | 20.07% | 3.30x |
+| `pathfinding` Hungarian (shift-comp) | 256.96 | 73,521 slots/s | 17.03% | 23.09x |
+| `pathfinding` Hungarian (raw) | 1,103.88 | 17,114 slots/s | 0.00% | 99.18x |
+
+Single-core `SubRowAlign (workspace)` runs 1.66x faster than `nalgebra` SVD-ICP at 100.00% F1. Multi-core `SubRowAlign (parallel)` runs 1.96x faster than raw `kiddo` nearest-neighbor lookup.
 
 ### Batch Accuracy Across Scenarios
 
@@ -83,23 +90,24 @@ cargo run --locked --release --manifest-path benchmarks/Cargo.toml
 
 | Method | `clean_0.9m` F1 | `gap_stress_0.9m` F1 (shifts) | `torture_5gap_drift` F1 (shifts) | `replant_caliper` F1 (replants) |
 | --- | ---: | ---: | ---: | ---: |
-| `SubRowAlign` | **100.00%** (0.78 ms) | **100.00% (0)** (0.96 ms) | **100.00% (0)** (1.18 ms) | **100.00% (10/10)** (0.25 ms) |
-| `nalgebra` SVD-ICP | 100.00% (0.53 ms) | 0.00% (10) | 39.95% (6) | 0.00% (n/a) |
-| `kiddo` ICP | 100.00% (1.13 ms) | 0.00% (10) | 39.95% (6) | 0.00% (n/a) |
-| `pathfinding` Hungarian (shift-comp) | 100.00% (2.63 ms) | 0.00% (10) | 35.96% (7) | 0.00% (n/a) |
-| `dtw_rs` Standard DTW | 100.00% (1.40 ms) | 0.00% (10) | 34.89% (8) | 0.00% (n/a) |
-| `pathfinding` Hungarian (raw) | 100.00% (3.24 ms) | 0.00% (10) | 0.00% (10) | 0.00% (n/a) |
-| `kiddo` NN | 100.00% (0.38 ms) | 0.00% (10) | 0.00% (10) | 0.00% (n/a) |
+| `SubRowAlign` | **100.00%** (1.96 ms) | **100.00% (0)** (1.59 ms) | **100.00% (0)** (1.65 ms) | **100.00% (10/10)** (0.34 ms) |
+| `nalgebra` SVD-ICP | 100.00% (1.14 ms) | 0.00% (10) (1.21 ms) | 39.95% (6) (0.68 ms) | 0.00% (n/a) (0.29 ms) |
+| `kiddo` ICP | 100.00% (2.55 ms) | 0.00% (10) (2.55 ms) | 39.95% (6) (1.20 ms) | 0.00% (n/a) (0.55 ms) |
+| `pathfinding` Hungarian (shift-comp) | 100.00% (5.12 ms) | 0.00% (10) (20.17 ms) | 35.96% (7) (51.51 ms) | 0.00% (n/a) (3.51 ms) |
+| `dtw_rs` Standard DTW | 100.00% (2.94 ms) | 0.00% (10) (1.93 ms) | 34.89% (8) (1.89 ms) | 0.00% (n/a) (0.47 ms) |
+| `pathfinding` Hungarian (raw) | 100.00% (7.08 ms) | 0.00% (10) (89.37 ms) | 0.00% (10) (96.10 ms) | 0.00% (n/a) (16.11 ms) |
+| `kiddo` NN | 100.00% (0.96 ms) | 0.00% (10) (0.46 ms) | 0.00% (10) (0.30 ms) | 0.00% (n/a) (0.15 ms) |
 
 ### Online Particle Filter Accuracy and Speed (1,134-Slot Map)
 
 | Method | Conv. (100 trials) | Mean RMSE | U-Turns | 512p x 8t (steps/s) | 4,096p x 8t (steps/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `SubRowAlign::SeeTreeFilter` | **100/100 (100.0%)** | **0.016 m** | **10/10** | **0.1677 ms (5,962/s, 42.8x)** | **1.2098 ms (827/s, 47.2x)** |
-| Pos-Only PF (grid, no caliper) | 65/100 (65.0%) | 0.474 m | n/a | 0.1644 ms (6,083/s, 43.6x) | 1.0439 ms (958/s, 54.7x) |
-| Naive Brute-Force PF (no grid) | 63/100 (63.0%) | 0.527 m | n/a | 7.1764 ms (139/s, 1.0x) | 57.0795 ms (18/s, 1.0x) |
+| `SubRowAlign::SeeTreeFilter` (`avx2+fma`) | **100/100 (100.0%)** | **0.016 m** | **10/10** | **0.0759 ms (13,171/s, 71.2x)** | **0.6290 ms (1,590/s, 69.0x)** |
+| `SubRowAlign::SeeTreeFilter` (scalar `66da7ea`) | 100/100 (100.0%) | 0.016 m | 10/10 | 0.1677 ms (5,962/s, 42.8x) | 1.2098 ms (827/s, 47.2x) |
+| Pos-Only PF (grid, no caliper) | 64/100 (64.0%) | 0.478 m | 10/10 | 0.0660 ms (15,151/s, 81.9x) | 0.5947 ms (1,681/s, 72.9x) |
+| Naive Brute-Force PF (no grid) | 63/100 (63.0%) | 0.527 m | 10/10 | 5.4057 ms (185/s, 1.0x) | 43.3719 ms (23/s, 1.0x) |
 
-Single-core CPU execution runs 4,096-particle wide-prior global localization at over 800 Hz without a GPU.
+Particle-parallel AVX2+FMA cuts 512-particle latency by 2.21x and 4,096-particle latency by 1.92x over scalar `66da7ea`. Single-core CPU execution runs 4,096-particle wide-prior localization at 1,590 Hz without a GPU.
 
 ## CLI Quick Start
 
@@ -127,7 +135,7 @@ sub-rowalign bench --check-gates
 
 - `verify`: runs the end-to-end synthetic accuracy suite (0.9 m gap stress, replant detection, and SeeTree U-turn trials). It exits non-zero if any gate fails.
 
-- `bench`: times full-orchard alignment (18,892 slots across 100 rows, gate `< 35 ms`) for `align_row` and `RowAlignWorkspace`. It also times 512-particle filter steps with 8 trunks (gate `< 0.35 ms/step`), prints `p50`/`p95`/`min`/`max` and throughput, and enforces both gates with `--check-gates`.
+- `bench`: prints `simd_backend` and the per-stage profile. It times 18,892-slot alignment (gate `< 25 ms`) for `align_row`, `RowAlignWorkspace`, and `align_rows_parallel`. It also times `SeeTreeFilter` at 512 particles (gate `< 0.20 ms/step`) and 4,096 particles with 8 trunks. `--check-gates` enforces both latency gates.
 
 ## C99 FFI
 

@@ -12,8 +12,8 @@ use sub_rowalign_core::{
 
 use crate::sim::{generate_row, observe_local_trunks, Rng, RowSimConfig};
 
-pub const BATCH_GATE_MS: f64 = 35.0;
-pub const SEETREE_STEP_GATE_MS: f64 = 0.35;
+pub const BATCH_GATE_MS: f64 = 25.0;
+pub const SEETREE_STEP_GATE_MS: f64 = 0.20;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct LatencyStats {
