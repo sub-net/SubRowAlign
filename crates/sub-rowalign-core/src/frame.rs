@@ -478,44 +478,57 @@ impl RowFrame {
             let ry = y_m - self.ay0;
             let u_q = rx * self.tx0 + ry * self.ty0;
             let v_q = -self.ty0 * rx + self.tx0 * ry;
-            let num_segs = self.segments.len();
-            let mut k0 = (*hint).min(num_segs - 1);
-
-            let mut steps = 0u8;
-            if u_q >= self.slot_chord_u[k0 + 1] {
-                while k0 + 1 < num_segs && u_q >= self.slot_chord_u[k0 + 1] {
-                    k0 += 1;
-                    steps += 1;
-                    if steps >= 8 {
-                        k0 = self
-                            .slot_chord_u
-                            .partition_point(|&u| u <= u_q)
-                            .saturating_sub(1)
-                            .min(num_segs - 1);
-                        break;
-                    }
-                }
-            } else if u_q < self.slot_chord_u[k0] {
-                while k0 > 0 && u_q < self.slot_chord_u[k0] {
-                    k0 -= 1;
-                    steps += 1;
-                    if steps >= 8 {
-                        k0 = self
-                            .slot_chord_u
-                            .partition_point(|&u| u <= u_q)
-                            .saturating_sub(1)
-                            .min(num_segs - 1);
-                        break;
-                    }
-                }
-            }
-
-            let (coord, best_k) = self.project_chord_monotonic_from(x_m, y_m, u_q, v_q, k0);
-            *hint = best_k;
-            return coord;
+            return self.project_chord_hinted_with_uv(x_m, y_m, u_q, v_q, hint);
         }
 
         self.project_full_scan(x_m, y_m)
+    }
+
+    /// Hinted projection when chord coordinates `(u_q, v_q)` are already known by the caller.
+    #[inline]
+    pub(crate) fn project_chord_hinted_with_uv(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        u_q: f64,
+        v_q: f64,
+        hint: &mut usize,
+    ) -> RowCoord {
+        let num_segs = self.segments.len();
+        let mut k0 = (*hint).min(num_segs - 1);
+
+        let mut steps = 0u8;
+        if u_q >= self.slot_chord_u[k0 + 1] {
+            while k0 + 1 < num_segs && u_q >= self.slot_chord_u[k0 + 1] {
+                k0 += 1;
+                steps += 1;
+                if steps >= 8 {
+                    k0 = self
+                        .slot_chord_u
+                        .partition_point(|&u| u <= u_q)
+                        .saturating_sub(1)
+                        .min(num_segs - 1);
+                    break;
+                }
+            }
+        } else if u_q < self.slot_chord_u[k0] {
+            while k0 > 0 && u_q < self.slot_chord_u[k0] {
+                k0 -= 1;
+                steps += 1;
+                if steps >= 8 {
+                    k0 = self
+                        .slot_chord_u
+                        .partition_point(|&u| u <= u_q)
+                        .saturating_sub(1)
+                        .min(num_segs - 1);
+                    break;
+                }
+            }
+        }
+
+        let (coord, best_k) = self.project_chord_monotonic_from(x_m, y_m, u_q, v_q, k0);
+        *hint = best_k;
+        coord
     }
 
     /// Validates and projects detections onto this row frame with zero temporary copies.

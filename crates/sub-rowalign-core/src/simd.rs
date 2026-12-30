@@ -394,14 +394,30 @@ fn compute_estimate_moments_scalar(
     (xm, ym, theta_mean, vx, vy, vt)
 }
 
-fn count_line_inliers_scalar(s: &[f32], n: &[f32], slope: f32, intercept: f32, tol: f32) -> usize {
-    let mut cnt = 0usize;
-    for i in 0..s.len() {
-        if abs_f32(n[i] - (intercept + slope * s[i])) <= tol {
-            cnt += 1;
+fn best_line_slope_scalar(
+    s: &[f32],
+    n: &[f32],
+    slopes: &[f32],
+    intercepts: &[f32],
+    tol: f32,
+) -> (usize, usize) {
+    let mut best_idx = 0usize;
+    let mut best_cnt = 0usize;
+    for t in 0..slopes.len() {
+        let m = slopes[t];
+        let b = intercepts[t];
+        let mut cnt = 0usize;
+        for i in 0..s.len() {
+            if abs_f32(n[i] - (b + m * s[i])) <= tol {
+                cnt += 1;
+            }
+        }
+        if cnt > best_cnt {
+            best_cnt = cnt;
+            best_idx = t;
         }
     }
-    cnt
+    (best_idx, best_cnt)
 }
 
 fn sum_w2_scalar(weights: &[f32]) -> f64 {
@@ -425,8 +441,7 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     use super::{
-        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
-        resolve_dominant_row,
+        eval_particles_dilated_scalar, predict_particles_scalar, resolve_dominant_row,
     };
     use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
@@ -1294,37 +1309,115 @@ mod avx2 {
 
     /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn count_line_inliers_avx2(
+    pub(crate) unsafe fn best_line_slope_avx2(
         s: &[f32],
         n: &[f32],
-        slope: f32,
-        intercept: f32,
+        slopes: &[f32],
+        intercepts: &[f32],
         tol: f32,
-    ) -> usize {
+    ) -> (usize, usize) {
         let len = s.len();
         assert_eq!(n.len(), len);
-        let v_slope = _mm256_set1_ps(slope);
-        let v_int = _mm256_set1_ps(intercept);
+        assert_eq!(slopes.len(), intercepts.len());
+        if slopes.is_empty() || len == 0 {
+            return (0, 0);
+        }
+
         let v_tol = _mm256_set1_ps(tol);
         let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF_u32 as i32));
+        let mut best_idx = 0usize;
+        let mut best_cnt = 0usize;
+
+        // Fast register-resident path for `len <= 32` (loads `s` and `n` ONCE across all trials).
+        if len <= 32 {
+            let mut s_buf = [f32::NAN; 32];
+            let mut n_buf = [f32::NAN; 32];
+            s_buf[..len].copy_from_slice(s);
+            n_buf[..len].copy_from_slice(n);
+
+            // SAFETY: Fixed 32-element arrays hold 4 contiguous 8-lane vectors.
+            let s0 = _mm256_loadu_ps(s_buf.as_ptr());
+            let n0 = _mm256_loadu_ps(n_buf.as_ptr());
+            let s1 = _mm256_loadu_ps(s_buf.as_ptr().add(8));
+            let n1 = _mm256_loadu_ps(n_buf.as_ptr().add(8));
+            let s2 = _mm256_loadu_ps(s_buf.as_ptr().add(16));
+            let n2 = _mm256_loadu_ps(n_buf.as_ptr().add(16));
+            let s3 = _mm256_loadu_ps(s_buf.as_ptr().add(24));
+            let n3 = _mm256_loadu_ps(n_buf.as_ptr().add(24));
+
+            for t in 0..slopes.len() {
+                let v_slope = _mm256_set1_ps(slopes[t]);
+                let v_int = _mm256_set1_ps(intercepts[t]);
+
+                let d0 = _mm256_and_ps(
+                    _mm256_sub_ps(n0, _mm256_fmadd_ps(v_slope, s0, v_int)),
+                    v_abs_mask,
+                );
+                let mut cnt =
+                    (_mm256_movemask_ps(_mm256_cmp_ps(d0, v_tol, _CMP_LE_OQ)) as u32).count_ones();
+                if len > 8 {
+                    let d1 = _mm256_and_ps(
+                        _mm256_sub_ps(n1, _mm256_fmadd_ps(v_slope, s1, v_int)),
+                        v_abs_mask,
+                    );
+                    cnt += (_mm256_movemask_ps(_mm256_cmp_ps(d1, v_tol, _CMP_LE_OQ)) as u32)
+                        .count_ones();
+                }
+                if len > 16 {
+                    let d2 = _mm256_and_ps(
+                        _mm256_sub_ps(n2, _mm256_fmadd_ps(v_slope, s2, v_int)),
+                        v_abs_mask,
+                    );
+                    cnt += (_mm256_movemask_ps(_mm256_cmp_ps(d2, v_tol, _CMP_LE_OQ)) as u32)
+                        .count_ones();
+                }
+                if len > 24 {
+                    let d3 = _mm256_and_ps(
+                        _mm256_sub_ps(n3, _mm256_fmadd_ps(v_slope, s3, v_int)),
+                        v_abs_mask,
+                    );
+                    cnt += (_mm256_movemask_ps(_mm256_cmp_ps(d3, v_tol, _CMP_LE_OQ)) as u32)
+                        .count_ones();
+                }
+                if (cnt as usize) > best_cnt {
+                    best_cnt = cnt as usize;
+                    best_idx = t;
+                }
+            }
+            return (best_idx, best_cnt);
+        }
 
         let chunks = len / 8;
-        let mut count = 0usize;
-        for c in 0..chunks {
-            let base = c * 8;
-            // SAFETY: `base + 8 <= len`.
-            let vs = _mm256_loadu_ps(s.as_ptr().add(base));
-            let vn = _mm256_loadu_ps(n.as_ptr().add(base));
-            let pred = _mm256_fmadd_ps(v_slope, vs, v_int);
-            let diff = _mm256_and_ps(_mm256_sub_ps(vn, pred), v_abs_mask);
-            let mask = _mm256_movemask_ps(_mm256_cmp_ps(diff, v_tol, _CMP_LE_OQ)) as u32;
-            count += mask.count_ones() as usize;
-        }
         let rem = chunks * 8;
-        if rem < len {
-            count += count_line_inliers_scalar(&s[rem..], &n[rem..], slope, intercept, tol);
+        for t in 0..slopes.len() {
+            let slope = slopes[t];
+            let intercept = intercepts[t];
+            let v_slope = _mm256_set1_ps(slope);
+            let v_int = _mm256_set1_ps(intercept);
+            let mut count = 0usize;
+            for c in 0..chunks {
+                let base = c * 8;
+                // SAFETY: `base + 8 <= len`.
+                let vs = _mm256_loadu_ps(s.as_ptr().add(base));
+                let vn = _mm256_loadu_ps(n.as_ptr().add(base));
+                let diff = _mm256_and_ps(
+                    _mm256_sub_ps(vn, _mm256_fmadd_ps(v_slope, vs, v_int)),
+                    v_abs_mask,
+                );
+                let mask = _mm256_movemask_ps(_mm256_cmp_ps(diff, v_tol, _CMP_LE_OQ)) as u32;
+                count += mask.count_ones() as usize;
+            }
+            for i in rem..len {
+                if crate::math::abs_f32(n[i] - (intercept + slope * s[i])) <= tol {
+                    count += 1;
+                }
+            }
+            if count > best_cnt {
+                best_cnt = count;
+                best_idx = t;
+            }
         }
-        count
+        (best_idx, best_cnt)
     }
 
     /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
@@ -1360,8 +1453,7 @@ mod sse41 {
     use core::arch::x86_64::*;
 
     use super::{
-        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
-        resolve_dominant_row,
+        eval_particles_dilated_scalar, predict_particles_scalar, resolve_dominant_row,
     };
     use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
@@ -2126,37 +2218,54 @@ mod sse41 {
 
     /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
     #[target_feature(enable = "sse4.1")]
-    pub(crate) unsafe fn count_line_inliers_sse41(
+    pub(crate) unsafe fn best_line_slope_sse41(
         s: &[f32],
         n: &[f32],
-        slope: f32,
-        intercept: f32,
+        slopes: &[f32],
+        intercepts: &[f32],
         tol: f32,
-    ) -> usize {
+    ) -> (usize, usize) {
         let len = s.len();
         assert_eq!(n.len(), len);
-        let v_slope = _mm_set1_ps(slope);
-        let v_int = _mm_set1_ps(intercept);
+        assert_eq!(slopes.len(), intercepts.len());
+        if slopes.is_empty() || len == 0 {
+            return (0, 0);
+        }
+
         let v_tol = _mm_set1_ps(tol);
         let v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFF_u32 as i32));
-
         let chunks = len / 4;
-        let mut count = 0usize;
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let vs = _mm_loadu_ps(s.as_ptr().add(base));
-            let vn = _mm_loadu_ps(n.as_ptr().add(base));
-            let pred = _mm_add_ps(_mm_mul_ps(v_slope, vs), v_int);
-            let diff = _mm_and_ps(_mm_sub_ps(vn, pred), v_abs_mask);
-            let mask = _mm_movemask_ps(_mm_cmple_ps(diff, v_tol)) as u32;
-            count += mask.count_ones() as usize;
-        }
         let rem = chunks * 4;
-        if rem < len {
-            count += count_line_inliers_scalar(&s[rem..], &n[rem..], slope, intercept, tol);
+        let mut best_idx = 0usize;
+        let mut best_cnt = 0usize;
+
+        for t in 0..slopes.len() {
+            let slope = slopes[t];
+            let intercept = intercepts[t];
+            let v_slope = _mm_set1_ps(slope);
+            let v_int = _mm_set1_ps(intercept);
+            let mut count = 0usize;
+            for c in 0..chunks {
+                let base = c * 4;
+                // SAFETY: `base + 4 <= len`.
+                let vs = _mm_loadu_ps(s.as_ptr().add(base));
+                let vn = _mm_loadu_ps(n.as_ptr().add(base));
+                let pred = _mm_add_ps(_mm_mul_ps(v_slope, vs), v_int);
+                let diff = _mm_and_ps(_mm_sub_ps(vn, pred), v_abs_mask);
+                let mask = _mm_movemask_ps(_mm_cmple_ps(diff, v_tol)) as u32;
+                count += mask.count_ones() as usize;
+            }
+            for i in rem..len {
+                if crate::math::abs_f32(n[i] - (intercept + slope * s[i])) <= tol {
+                    count += 1;
+                }
+            }
+            if count > best_cnt {
+                best_cnt = count;
+                best_idx = t;
+            }
         }
-        count
+        (best_idx, best_cnt)
     }
 
     /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
@@ -2189,8 +2298,7 @@ mod neon {
     use core::arch::aarch64::*;
 
     use super::{
-        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
-        resolve_dominant_row,
+        eval_particles_dilated_scalar, predict_particles_scalar, resolve_dominant_row,
     };
     use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
@@ -2887,33 +2995,50 @@ mod neon {
         (xm, ym, theta_mean, vx, vy, vt)
     }
 
-    pub(crate) unsafe fn count_line_inliers_neon(
+    pub(crate) unsafe fn best_line_slope_neon(
         s: &[f32],
         n: &[f32],
-        slope: f32,
-        intercept: f32,
+        slopes: &[f32],
+        intercepts: &[f32],
         tol: f32,
-    ) -> usize {
+    ) -> (usize, usize) {
         let len = s.len();
         assert_eq!(n.len(), len);
-        let v_slope = vdupq_n_f32(slope);
-        let v_int = vdupq_n_f32(intercept);
+        assert_eq!(slopes.len(), intercepts.len());
+        if slopes.is_empty() || len == 0 {
+            return (0, 0);
+        }
         let v_tol = vdupq_n_f32(tol);
         let chunks = len / 4;
-        let mut count = 0usize;
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let pred = vfmaq_f32(v_int, v_slope, vld1q_f32(s.as_ptr().add(base)));
-            let diff = vabdq_f32(vld1q_f32(n.as_ptr().add(base)), pred);
-            let mask = vcleq_f32(diff, v_tol);
-            count += (vaddvq_u32(vshrq_n_u32(mask, 31))) as usize;
-        }
         let rem = chunks * 4;
-        if rem < len {
-            count += count_line_inliers_scalar(&s[rem..], &n[rem..], slope, intercept, tol);
+        let mut best_idx = 0usize;
+        let mut best_cnt = 0usize;
+
+        for t in 0..slopes.len() {
+            let slope = slopes[t];
+            let intercept = intercepts[t];
+            let v_slope = vdupq_n_f32(slope);
+            let v_int = vdupq_n_f32(intercept);
+            let mut count = 0usize;
+            for c in 0..chunks {
+                let base = c * 4;
+                // SAFETY: `base + 4 <= len`.
+                let pred = vfmaq_f32(v_int, v_slope, vld1q_f32(s.as_ptr().add(base)));
+                let diff = vabdq_f32(vld1q_f32(n.as_ptr().add(base)), pred);
+                let mask = vcleq_f32(diff, v_tol);
+                count += (vaddvq_u32(vshrq_n_u32(mask, 31))) as usize;
+            }
+            for i in rem..len {
+                if crate::math::abs_f32(n[i] - (intercept + slope * s[i])) <= tol {
+                    count += 1;
+                }
+            }
+            if count > best_cnt {
+                best_cnt = count;
+                best_idx = t;
+            }
         }
-        count
+        (best_idx, best_cnt)
     }
 
     pub(crate) unsafe fn sum_w2_neon(weights: &[f32]) -> f64 {
@@ -2944,8 +3069,7 @@ mod wasm128 {
     use core::arch::wasm32::*;
 
     use super::{
-        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
-        resolve_dominant_row,
+        eval_particles_dilated_scalar, predict_particles_scalar, resolve_dominant_row,
     };
     use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
@@ -3610,33 +3734,53 @@ mod wasm128 {
         (xm, ym, theta_mean, vx, vy, vt)
     }
 
-    pub(crate) unsafe fn count_line_inliers_wasm(
+    pub(crate) unsafe fn best_line_slope_wasm(
         s: &[f32],
         n: &[f32],
-        slope: f32,
-        intercept: f32,
+        slopes: &[f32],
+        intercepts: &[f32],
         tol: f32,
-    ) -> usize {
+    ) -> (usize, usize) {
         let len = s.len();
         assert_eq!(n.len(), len);
-        let v_slope = f32x4_splat(slope);
-        let v_int = f32x4_splat(intercept);
+        assert_eq!(slopes.len(), intercepts.len());
+        if slopes.is_empty() || len == 0 {
+            return (0, 0);
+        }
         let v_tol = f32x4_splat(tol);
         let chunks = len / 4;
-        let mut count = 0usize;
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let pred = f32x4_add(f32x4_mul(v_slope, v128_load(s.as_ptr().add(base).cast())), v_int);
-            let diff = f32x4_abs(f32x4_sub(v128_load(n.as_ptr().add(base).cast()), pred));
-            let mask = i32x4_bitmask(f32x4_le(diff, v_tol)) as u32;
-            count += mask.count_ones() as usize;
-        }
         let rem = chunks * 4;
-        if rem < len {
-            count += count_line_inliers_scalar(&s[rem..], &n[rem..], slope, intercept, tol);
+        let mut best_idx = 0usize;
+        let mut best_cnt = 0usize;
+
+        for t in 0..slopes.len() {
+            let slope = slopes[t];
+            let intercept = intercepts[t];
+            let v_slope = f32x4_splat(slope);
+            let v_int = f32x4_splat(intercept);
+            let mut count = 0usize;
+            for c in 0..chunks {
+                let base = c * 4;
+                // SAFETY: `base + 4 <= len`.
+                let pred = f32x4_add(
+                    f32x4_mul(v_slope, v128_load(s.as_ptr().add(base).cast())),
+                    v_int,
+                );
+                let diff = f32x4_abs(f32x4_sub(v128_load(n.as_ptr().add(base).cast()), pred));
+                let mask = i32x4_bitmask(f32x4_le(diff, v_tol)) as u32;
+                count += mask.count_ones() as usize;
+            }
+            for i in rem..len {
+                if crate::math::abs_f32(n[i] - (intercept + slope * s[i])) <= tol {
+                    count += 1;
+                }
+            }
+            if count > best_cnt {
+                best_cnt = count;
+                best_idx = t;
+            }
         }
-        count
+        (best_idx, best_cnt)
     }
 
     pub(crate) unsafe fn sum_w2_wasm(weights: &[f32]) -> f64 {
@@ -3971,13 +4115,13 @@ pub(crate) fn compute_estimate_moments(
     }
 }
 
-pub(crate) fn count_line_inliers_f32(
+pub(crate) fn best_line_slope_f32(
     s: &[f32],
     n: &[f32],
-    slope: f32,
-    intercept: f32,
+    slopes: &[f32],
+    intercepts: &[f32],
     tol: f32,
-) -> usize {
+) -> (usize, usize) {
     match detect_backend() {
         #[cfg(all(
             target_arch = "x86_64",
@@ -3985,7 +4129,7 @@ pub(crate) fn count_line_inliers_f32(
         ))]
         Backend::Avx2Fma => {
             // SAFETY: `detect_backend()` verified AVX2 and FMA support.
-            unsafe { avx2::count_line_inliers_avx2(s, n, slope, intercept, tol) }
+            unsafe { avx2::best_line_slope_avx2(s, n, slopes, intercepts, tol) }
         }
         #[cfg(all(
             target_arch = "x86_64",
@@ -3993,19 +4137,19 @@ pub(crate) fn count_line_inliers_f32(
         ))]
         Backend::Sse41 => {
             // SAFETY: `detect_backend()` verified SSE4.1 support.
-            unsafe { sse41::count_line_inliers_sse41(s, n, slope, intercept, tol) }
+            unsafe { sse41::best_line_slope_sse41(s, n, slopes, intercepts, tol) }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Backend::Neon => {
             // SAFETY: Compiled for `aarch64` with NEON enabled.
-            unsafe { neon::count_line_inliers_neon(s, n, slope, intercept, tol) }
+            unsafe { neon::best_line_slope_neon(s, n, slopes, intercepts, tol) }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Backend::WasmSimd128 => {
             // SAFETY: Compiled for `wasm32` with `simd128` enabled.
-            unsafe { wasm128::count_line_inliers_wasm(s, n, slope, intercept, tol) }
+            unsafe { wasm128::best_line_slope_wasm(s, n, slopes, intercepts, tol) }
         }
-        Backend::Scalar => count_line_inliers_scalar(s, n, slope, intercept, tol),
+        Backend::Scalar => best_line_slope_scalar(s, n, slopes, intercepts, tol),
     }
 }
 
@@ -4047,14 +4191,20 @@ mod unit_tests {
 
     #[test]
     fn simd_kernels_match_scalar_reference() {
-        // Test count_line_inliers_f32
+        // Test best_line_slope_f32 (both <= 32 fast register path and > 32 chunked path)
         let sf: alloc::vec::Vec<f32> = (0..35).map(|i| i as f32 * 0.9).collect();
         let nf: alloc::vec::Vec<f32> = (0..35)
             .map(|i| 0.03 * (i as f32 * 0.9) - 0.4 + if i % 5 == 0 { 0.8 } else { 0.05 })
             .collect();
+        let slopes = [0.0_f32, 0.025, 0.03, -0.02, 0.031];
+        let intercepts = [0.0_f32, -0.2, -0.4, 0.1, -0.39];
         assert_eq!(
-            count_line_inliers_f32(&sf, &nf, 0.03, -0.4, 0.25),
-            count_line_inliers_scalar(&sf, &nf, 0.03, -0.4, 0.25)
+            best_line_slope_f32(&sf[..27], &nf[..27], &slopes, &intercepts, 0.25),
+            best_line_slope_scalar(&sf[..27], &nf[..27], &slopes, &intercepts, 0.25)
+        );
+        assert_eq!(
+            best_line_slope_f32(&sf, &nf, &slopes, &intercepts, 0.25),
+            best_line_slope_scalar(&sf, &nf, &slopes, &intercepts, 0.25)
         );
 
         // Test evaluate_tempered_weights

@@ -197,6 +197,7 @@ fn apply_stage1_transform(
             let (ax0, ay0, tx0, ty0) = ws.frame.chord_basis();
             let a_ux = stage1.se2.cos_t * tx0 + stage1.se2.sin_t * ty0;
             let a_uy = -stage1.se2.sin_t * tx0 + stage1.se2.cos_t * ty0;
+            let b_u = (stage1.se2.tx_m - ax0) * tx0 + (stage1.se2.ty_m - ay0) * ty0;
             let b_n = -(stage1.se2.tx_m - ax0) * ty0 + (stage1.se2.ty_m - ay0) * tx0;
             let n_pre_gate = cfg.max_cross_track_m + 0.20;
 
@@ -206,8 +207,11 @@ fn apply_stage1_transform(
                     ws.out_of_corridor_ids.push(det.detection_id);
                     continue;
                 }
+                let u_q = a_ux * det.x_m + a_uy * det.y_m + b_u;
                 let (ax, ay) = stage1.se2.apply(det.x_m, det.y_m);
-                let proj = ws.frame.project_unchecked_hinted(ax, ay, &mut proj_hint);
+                let proj = ws
+                    .frame
+                    .project_chord_hinted_with_uv(ax, ay, u_q, n_approx, &mut proj_hint);
                 if frame::abs_f64(proj.cross_track_m) <= cfg.max_cross_track_m {
                     ws.aligned_dets.push(graph::AlignedDetection {
                         det: *det,
@@ -434,8 +438,6 @@ pub fn align_rows_parallel(
     cfg: &AlignConfig,
     threads: usize,
 ) -> Result<Vec<RowAlignResult>, AlignError> {
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     validate_config(cfg)?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -445,23 +447,18 @@ pub fn align_rows_parallel(
         .map(|n| n.get())
         .unwrap_or(1);
     let num_threads = if threads == 0 {
-        available.min(rows.len().div_ceil(10)).clamp(1, 12)
+        available.min(rows.len().div_ceil(4)).clamp(1, 20)
     } else {
         threads.clamp(1, rows.len())
     };
 
-    let mut max_slots = 0usize;
-    let mut max_dets = 0usize;
-    for &(slots, dets) in rows {
-        if slots.len() > max_slots {
-            max_slots = slots.len();
-        }
-        if dets.len() > max_dets {
-            max_dets = dets.len();
-        }
-    }
-
     if num_threads == 1 {
+        let mut max_slots = 0usize;
+        let mut max_dets = 0usize;
+        for &(slots, dets) in rows {
+            max_slots = max_slots.max(slots.len());
+            max_dets = max_dets.max(dets.len());
+        }
         let mut ws = RowAlignWorkspace::with_capacity(max_slots, max_dets);
         let mut out = Vec::with_capacity(rows.len());
         for &(slots, dets) in rows {
@@ -470,88 +467,44 @@ pub fn align_rows_parallel(
         return Ok(out);
     }
 
-    let next_idx = AtomicUsize::new(0);
-    let has_error = AtomicBool::new(false);
-    let per_worker_cap = rows.len().div_ceil(num_threads) + 2;
+    let chunk_size = rows.len().div_ceil(num_threads);
+    let mut chunks = rows.chunks(chunk_size);
+    let first_chunk = chunks.next().unwrap_or(&[]);
 
-    let per_thread: Vec<Vec<(usize, Result<RowAlignResult, AlignError>)>> =
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_threads - 1);
-            for _ in 1..num_threads {
-                let next_ref = &next_idx;
-                let err_ref = &has_error;
-                handles.push(s.spawn(move || {
-                    let mut ws = RowAlignWorkspace::with_capacity(max_slots, max_dets);
-                    let mut local = Vec::with_capacity(per_worker_cap);
-                    loop {
-                        if err_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= rows.len() {
-                            break;
-                        }
-                        let (slots, dets) = rows[idx];
-                        let res = align_row_with_scratch(slots, dets, cfg, &mut ws);
-                        if res.is_err() {
-                            err_ref.store(true, Ordering::Relaxed);
-                        }
-                        local.push((idx, res));
-                    }
-                    local
-                }));
-            }
-
-            // Execute worker 0 directly on the calling thread to eliminate 1 spawn + wakeup latency.
-            let mut ws0 = RowAlignWorkspace::with_capacity(max_slots, max_dets);
-            let mut local0 = Vec::with_capacity(per_worker_cap);
-            loop {
-                if has_error.load(Ordering::Relaxed) {
-                    break;
-                }
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= rows.len() {
-                    break;
-                }
-                let (slots, dets) = rows[idx];
-                let res = align_row_with_scratch(slots, dets, cfg, &mut ws0);
-                if res.is_err() {
-                    has_error.store(true, Ordering::Relaxed);
-                }
-                local0.push((idx, res));
-            }
-
-            let mut collected = Vec::with_capacity(num_threads);
-            collected.push(local0);
-            for h in handles {
-                collected.push(h.join().expect("align_rows_parallel worker panicked"));
-            }
-            collected
-        });
-
-    let mut ordered: Vec<Option<RowAlignResult>> = (0..rows.len()).map(|_| None).collect();
-    let mut first_err: Option<(usize, AlignError)> = None;
-
-    for batch in per_thread {
-        for (idx, res) in batch {
-            match res {
-                Ok(val) => ordered[idx] = Some(val),
-                Err(e) => {
-                    if first_err.is_none_or(|(best_i, _)| idx < best_i) {
-                        first_err = Some((idx, e));
-                    }
-                }
-            }
+    let run_chunk = |chunk: &[(&[PlantingSlot], &[TrunkDetection])]| -> Result<Vec<RowAlignResult>, AlignError> {
+        let mut max_slots = 0usize;
+        let mut max_dets = 0usize;
+        for &(slots, dets) in chunk {
+            max_slots = max_slots.max(slots.len());
+            max_dets = max_dets.max(dets.len());
         }
-    }
+        let mut ws = RowAlignWorkspace::with_capacity(max_slots, max_dets);
+        let mut local = Vec::with_capacity(chunk.len());
+        for &(slots, dets) in chunk {
+            local.push(align_row_with_scratch(slots, dets, cfg, &mut ws)?);
+        }
+        Ok(local)
+    };
 
-    if let Some((_, err)) = first_err {
-        return Err(err);
-    }
+    let chunk_results: Vec<Result<Vec<RowAlignResult>, AlignError>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(num_threads.saturating_sub(1));
+        for chunk in chunks {
+            handles.push(s.spawn(move || run_chunk(chunk)));
+        }
+        // Execute chunk 0 directly on the calling thread to eliminate 1 spawn + wakeup latency.
+        let res0 = run_chunk(first_chunk);
+
+        let mut collected = Vec::with_capacity(handles.len() + 1);
+        collected.push(res0);
+        for h in handles {
+            collected.push(h.join().expect("align_rows_parallel worker panicked"));
+        }
+        collected
+    });
 
     let mut out = Vec::with_capacity(rows.len());
-    for item in ordered {
-        out.push(item.expect("all rows processed"));
+    for batch_res in chunk_results {
+        out.extend(batch_res?);
     }
     Ok(out)
 }

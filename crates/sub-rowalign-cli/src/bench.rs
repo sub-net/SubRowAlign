@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sub_rowalign_core::{
-    active_simd_backend, align_row, align_row_with_scratch, align_rows_parallel, AlignConfig,
-    OdomStep, PlantingSlot, Pose2D, PoseStd, RowAlignWorkspace, SeeTreeConfig, SeeTreeFilter,
-    TrunkDetection,
+    active_simd_backend, align_row, align_row_profiled, align_row_with_scratch,
+    align_rows_parallel, AlignConfig, OdomStep, PlantingSlot, Pose2D, PoseStd, RowAlignWorkspace,
+    SeeTreeConfig, SeeTreeFilter, TrunkDetection,
 };
 
 use crate::sim::{generate_row, observe_local_trunks, Rng, RowSimConfig};
@@ -42,6 +42,16 @@ fn compute_stats(samples: &mut [f64]) -> LatencyStats {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct BatchProfileMs {
+    pub frame_ms: f64,
+    pub project_ms: f64,
+    pub ransac_ms: f64,
+    pub transform_ms: f64,
+    pub graph_ms: f64,
+    pub dtw_ms: f64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct BenchReport {
     pub simd_backend: String,
@@ -53,6 +63,7 @@ pub struct BenchReport {
     pub batch_workspace_median_ms: f64,
     pub batch_workspace_stats: LatencyStats,
     pub batch_workspace_slots_per_sec: f64,
+    pub batch_profile_ms: BatchProfileMs,
     pub batch_parallel_threads: usize,
     pub batch_parallel_median_ms: f64,
     pub batch_parallel_stats: LatencyStats,
@@ -172,6 +183,34 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         (total_slots as f64) / (batch_workspace_median_ms / 1000.0)
     } else {
         0.0
+    };
+
+    // 1b-prof. Single-pass per-stage profile breakdown across the 100 rows (outside timed rounds).
+    let mut prof_frame_ns = 0u64;
+    let mut prof_project_ns = 0u64;
+    let mut prof_ransac_ns = 0u64;
+    let mut prof_transform_ns = 0u64;
+    let mut prof_graph_ns = 0u64;
+    let mut prof_dtw_ns = 0u64;
+    for (slots, dets) in &rows_data {
+        let (res, bd) =
+            align_row_profiled(black_box(slots), black_box(dets), black_box(&cfg), &mut ws)
+                .map_err(|e| format!("bench batch profile failed: {e}"))?;
+        black_box(res.assignments.len());
+        prof_frame_ns += bd.frame_ns;
+        prof_project_ns += bd.project_ns;
+        prof_ransac_ns += bd.ransac_ns;
+        prof_transform_ns += bd.transform_ns;
+        prof_graph_ns += bd.graph_ns;
+        prof_dtw_ns += bd.dtw_ns;
+    }
+    let batch_profile_ms = BatchProfileMs {
+        frame_ms: (prof_frame_ns as f64) / 1_000_000.0,
+        project_ms: (prof_project_ns as f64) / 1_000_000.0,
+        ransac_ms: (prof_ransac_ns as f64) / 1_000_000.0,
+        transform_ms: (prof_transform_ns as f64) / 1_000_000.0,
+        graph_ms: (prof_graph_ns as f64) / 1_000_000.0,
+        dtw_ms: (prof_dtw_ns as f64) / 1_000_000.0,
     };
 
     // 1c. Same 100-row orchard across all available CPU cores via align_rows_parallel.
@@ -327,6 +366,7 @@ pub fn run_bench(rounds: usize) -> Result<BenchReport, String> {
         batch_workspace_median_ms,
         batch_workspace_stats,
         batch_workspace_slots_per_sec,
+        batch_profile_ms,
         batch_parallel_threads,
         batch_parallel_median_ms,
         batch_parallel_stats,

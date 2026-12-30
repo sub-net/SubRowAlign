@@ -126,6 +126,10 @@ pub(crate) fn align_sequence_with_scratch(
     } else {
         0.0
     };
+    let inv_spacing = 1.0 / spacing_m.max(1e-6);
+    let g_tol = cfg.graph_edge_tol_m;
+    let g_tol2 = (g_tol * g_tol) as f32;
+    let g_inv_tol = (1.0 / g_tol) as f32;
 
     // Build sparse gated match edges sorted by (det_idx, slot_idx) using monotonic two-pointer scan.
     sc.edges.clear();
@@ -156,7 +160,8 @@ pub(crate) fn align_sequence_with_scratch(
 
         for j in lo..hi {
             let ds = d.s_m - slot_s[j];
-            let g_score = graph.topology_score(i, j, frame, cfg);
+            let g_score =
+                graph.topology_score_fast(i, j, slot_s, inv_spacing, g_tol, g_tol2, g_inv_tol);
             let s_cal = slot_cal[j];
             let cal_pen = if det_cal > 0.0 && s_cal > 0.0 && inv_cal_sigma > 0.0 {
                 let z = abs_f32(det_cal - s_cal) * inv_cal_sigma;
@@ -196,13 +201,21 @@ pub(crate) fn align_sequence_with_scratch(
     if sc.prev_edge.len() < num_edges {
         sc.prev_edge.resize(num_edges, NONE_EDGE);
     }
-    sc.slot_best_v.resize(n, 0.0);
+    if sc.slot_best_v.len() < n {
+        sc.slot_best_v.resize(n, 0.0);
+    }
     sc.slot_best_v[..n].fill(0.0);
-    sc.slot_best_e.resize(n, NONE_EDGE);
+    if sc.slot_best_e.len() < n {
+        sc.slot_best_e.resize(n, NONE_EDGE);
+    }
     sc.slot_best_e[..n].fill(NONE_EDGE);
-    sc.pref_v.resize(n, 0.0);
+    if sc.pref_v.len() < n {
+        sc.pref_v.resize(n, 0.0);
+    }
     sc.pref_v[0] = 0.0;
-    sc.pref_e.resize(n, NONE_EDGE);
+    if sc.pref_e.len() < n {
+        sc.pref_e.resize(n, NONE_EDGE);
+    }
     sc.pref_e[0] = NONE_EDGE;
 
     let mut opt_gain = 0.0_f64;
@@ -303,9 +316,11 @@ pub(crate) fn align_sequence_with_scratch(
     }
 
     // Record top-2 full-chain gains per slot for O(1) competing-detection margin lookup.
-    sc.slot_top2.clear();
-    sc.slot_top2
-        .resize(n, (f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
+    if sc.slot_top2.len() < n {
+        sc.slot_top2
+            .resize(n, (f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
+    }
+    sc.slot_top2[..n].fill((f64::NEG_INFINITY, NONE_EDGE, f64::NEG_INFINITY));
     for e in 0..num_edges {
         let edge = sc.edges[e];
         let cg = sc.f_gain[e] + sc.b_gain[e] - edge.gain;
@@ -372,16 +387,30 @@ pub(crate) fn align_sequence_with_scratch(
         let dn2_f = dn_f * dn_f;
         let d_best = fast_sqrt_f32(ds_f * ds_f + dn2_f);
         let mut d_second2 = f32::INFINITY;
-        let check_lo = sj.saturating_sub(2);
-        let check_hi = (sj + 3).min(n);
-        for (k, &sk) in slot_s.iter().enumerate().take(check_hi).skip(check_lo) {
-            if k == sj {
-                continue;
+        if (sj == 0 || d.s_m >= slot_s[sj - 1]) && (sj + 1 >= n || d.s_m <= slot_s[sj + 1]) {
+            if sj > 0 {
+                let dsk = (d.s_m - slot_s[sj - 1]) as f32;
+                d_second2 = dsk * dsk + dn2_f;
             }
-            let dsk = (d.s_m - sk) as f32;
-            let dk2 = dsk * dsk + dn2_f;
-            if dk2 < d_second2 {
-                d_second2 = dk2;
+            if sj + 1 < n {
+                let dsk = (d.s_m - slot_s[sj + 1]) as f32;
+                let dk2 = dsk * dsk + dn2_f;
+                if dk2 < d_second2 {
+                    d_second2 = dk2;
+                }
+            }
+        } else {
+            let check_lo = sj.saturating_sub(2);
+            let check_hi = (sj + 3).min(n);
+            for (k, &sk) in slot_s.iter().enumerate().take(check_hi).skip(check_lo) {
+                if k == sj {
+                    continue;
+                }
+                let dsk = (d.s_m - sk) as f32;
+                let dk2 = dsk * dsk + dn2_f;
+                if dk2 < d_second2 {
+                    d_second2 = dk2;
+                }
             }
         }
         let dist_margin_m = if d_second2.is_finite() {

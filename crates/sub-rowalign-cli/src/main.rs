@@ -563,6 +563,15 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             report.batch_workspace_slots_per_sec,
         );
         println!(
+            "batch_profile_ms: frame={:.2} project={:.2} ransac={:.2} transform={:.2} graph={:.2} dtw={:.2}",
+            report.batch_profile_ms.frame_ms,
+            report.batch_profile_ms.project_ms,
+            report.batch_profile_ms.ransac_ms,
+            report.batch_profile_ms.transform_ms,
+            report.batch_profile_ms.graph_ms,
+            report.batch_profile_ms.dtw_ms,
+        );
+        println!(
             "batch_parallel: slots={} rows={} threads={} p50={:.2} ms p95={:.2} ms min={:.2} ms max={:.2} ms ({:.0} slots/s)",
             report.batch_total_slots,
             report.batch_rows,

@@ -75,55 +75,34 @@ impl NeighborhoodGraph {
                 let mut worst_idx = 0usize;
                 let mut worst_d2 = max_edge2;
 
+                // Two-pointer closest-|ds| merge: exits as soon as both sides exceed `worst_d2`.
                 let mut l = i;
-                while l > 0 {
-                    l -= 1;
-                    let ds = (dets[l].s_m - si) as f32;
-                    let ds2 = ds * ds;
-                    if ds2 > worst_d2 || -ds > max_edge {
-                        break;
-                    }
-                    let dn = (dets[l].n_m - ni) as f32;
-                    let d2 = ds2 + dn * dn;
-                    if d2 <= max_edge2 && d2 > 1e-12 {
-                        let ev = EdgeVec { ds, dn };
-                        if count < k {
-                            top_d2[count] = d2;
-                            top_ev[count] = ev;
-                            count += 1;
-                            if count == k {
-                                let mut wi = 0usize;
-                                for t in 1..k {
-                                    if top_d2[t] > top_d2[wi] {
-                                        wi = t;
-                                    }
-                                }
-                                worst_idx = wi;
-                                worst_d2 = top_d2[wi];
-                            }
-                        } else if d2 < worst_d2 {
-                            top_d2[worst_idx] = d2;
-                            top_ev[worst_idx] = ev;
-                            let mut wi = 0usize;
-                            for t in 1..k {
-                                if top_d2[t] > top_d2[wi] {
-                                    wi = t;
-                                }
-                            }
-                            worst_idx = wi;
-                            worst_d2 = top_d2[wi];
-                        }
-                    }
-                }
-
                 let mut r = i + 1;
-                while r < m {
-                    let ds = (dets[r].s_m - si) as f32;
-                    let ds2 = ds * ds;
-                    if ds2 > worst_d2 || ds > max_edge {
+                loop {
+                    let ds_l = if l > 0 {
+                        (si - dets[l - 1].s_m) as f32
+                    } else {
+                        f32::INFINITY
+                    };
+                    let ds_r = if r < m {
+                        (dets[r].s_m - si) as f32
+                    } else {
+                        f32::INFINITY
+                    };
+                    let pick_left = ds_l <= ds_r;
+                    let abs_ds = if pick_left { ds_l } else { ds_r };
+                    let ds2 = abs_ds * abs_ds;
+                    if abs_ds > max_edge || ds2 >= worst_d2 {
                         break;
                     }
-                    let dn = (dets[r].n_m - ni) as f32;
+                    let (ds, dn) = if pick_left {
+                        l -= 1;
+                        (-ds_l, (dets[l].n_m - ni) as f32)
+                    } else {
+                        let idx = r;
+                        r += 1;
+                        (ds_r, (dets[idx].n_m - ni) as f32)
+                    };
                     let d2 = ds2 + dn * dn;
                     if d2 <= max_edge2 && d2 > 1e-12 {
                         let ev = EdgeVec { ds, dn };
@@ -154,7 +133,6 @@ impl NeighborhoodGraph {
                             worst_d2 = top_d2[wi];
                         }
                     }
-                    r += 1;
                 }
 
                 self.fixed4.push(Node4 {
@@ -240,17 +218,33 @@ impl NeighborhoodGraph {
         frame: &RowFrame,
         cfg: &AlignConfig,
     ) -> f64 {
+        let tol = cfg.graph_edge_tol_m;
+        let tol2 = (tol * tol) as f32;
+        let inv_tol = (1.0 / tol) as f32;
+        let inv_spacing = 1.0 / frame.median_spacing_m().max(1e-6);
+        self.topology_score_fast(det_idx, slot_idx, frame.slot_s(), inv_spacing, tol, tol2, inv_tol)
+    }
+
+    /// Hot-path topology score using precomputed `inv_spacing` for O(1) index estimation.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn topology_score_fast(
+        &self,
+        det_idx: usize,
+        slot_idx: usize,
+        slot_s: &[f64],
+        inv_spacing: f64,
+        tol: f64,
+        tol2: f32,
+        inv_tol: f32,
+    ) -> f64 {
         let det_edges = self.det_edges(det_idx);
         if det_edges.is_empty() {
             return 0.5;
         }
 
-        let slot_s = frame.slot_s();
         let n = slot_s.len();
         let sj = slot_s[slot_idx];
-        let tol = cfg.graph_edge_tol_m;
-        let tol2 = (tol * tol) as f32;
-        let inv_tol = (1.0 / tol) as f32;
         let mut matched_weight = 0.0_f32;
 
         for edge in det_edges {
@@ -261,48 +255,90 @@ impl NeighborhoodGraph {
             let ds = edge.ds as f64;
             let target_s = sj + ds;
 
-            let best_err_s = if ds >= 0.0 {
-                let mut p = slot_idx + 1;
-                if p < n {
-                    while p + 1 < n && slot_s[p + 1] < target_s {
-                        p += 1;
-                    }
-                    let mut err = abs_f64(slot_s[p] - target_s);
-                    if p + 1 < n {
-                        let e_next = abs_f64(slot_s[p + 1] - target_s);
-                        if e_next < err {
-                            err = e_next;
+            let best_err_s = if ds > 0.0 {
+                if slot_idx + 1 < n {
+                    let step = ((ds * inv_spacing + 0.5) as usize).max(1);
+                    let mut p = (slot_idx + step).min(n - 1);
+                    if slot_s[p] > target_s {
+                        while p > slot_idx + 1 && slot_s[p - 1] >= target_s {
+                            p -= 1;
                         }
-                    }
-                    if ds == 0.0 && slot_idx > 0 {
-                        let e_prev = abs_f64(slot_s[slot_idx - 1] - target_s);
-                        if e_prev < err {
-                            err = e_prev;
+                        let mut err = slot_s[p] - target_s;
+                        if p > slot_idx + 1 {
+                            let e_prev = target_s - slot_s[p - 1];
+                            if e_prev < err {
+                                err = e_prev;
+                            }
                         }
+                        err
+                    } else {
+                        while p + 1 < n && slot_s[p + 1] < target_s {
+                            p += 1;
+                        }
+                        let mut err = target_s - slot_s[p];
+                        if p + 1 < n {
+                            let e_next = slot_s[p + 1] - target_s;
+                            if e_next < err {
+                                err = e_next;
+                            }
+                        }
+                        err
                     }
-                    err
                 } else if slot_idx > 0 {
                     abs_f64(slot_s[slot_idx - 1] - target_s)
                 } else {
                     f64::INFINITY
                 }
-            } else if slot_idx > 0 {
-                let mut p = slot_idx - 1;
-                while p > 0 && slot_s[p - 1] > target_s {
-                    p -= 1;
-                }
-                let mut err = abs_f64(slot_s[p] - target_s);
-                if p > 0 {
-                    let e_prev = abs_f64(slot_s[p - 1] - target_s);
-                    if e_prev < err {
-                        err = e_prev;
+            } else if ds < 0.0 {
+                if slot_idx > 0 {
+                    let step = (((-ds) * inv_spacing + 0.5) as usize).max(1);
+                    let mut p = slot_idx.saturating_sub(step);
+                    if slot_s[p] < target_s {
+                        while p + 1 < slot_idx && slot_s[p + 1] <= target_s {
+                            p += 1;
+                        }
+                        let mut err = target_s - slot_s[p];
+                        if p + 1 < slot_idx {
+                            let e_next = slot_s[p + 1] - target_s;
+                            if e_next < err {
+                                err = e_next;
+                            }
+                        }
+                        err
+                    } else {
+                        while p > 0 && slot_s[p - 1] > target_s {
+                            p -= 1;
+                        }
+                        let mut err = slot_s[p] - target_s;
+                        if p > 0 {
+                            let e_prev = target_s - slot_s[p - 1];
+                            if e_prev < err {
+                                err = e_prev;
+                            }
+                        }
+                        err
                     }
+                } else if slot_idx + 1 < n {
+                    abs_f64(slot_s[slot_idx + 1] - target_s)
+                } else {
+                    f64::INFINITY
                 }
-                err
-            } else if slot_idx + 1 < n {
-                abs_f64(slot_s[slot_idx + 1] - target_s)
             } else {
-                f64::INFINITY
+                let e_next = if slot_idx + 1 < n {
+                    abs_f64(slot_s[slot_idx + 1] - target_s)
+                } else {
+                    f64::INFINITY
+                };
+                let e_prev = if slot_idx > 0 {
+                    abs_f64(slot_s[slot_idx - 1] - target_s)
+                } else {
+                    f64::INFINITY
+                };
+                if e_prev < e_next {
+                    e_prev
+                } else {
+                    e_next
+                }
             };
 
             if best_err_s > tol {
