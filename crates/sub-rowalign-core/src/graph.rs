@@ -42,7 +42,7 @@ pub struct NeighborhoodGraph {
     fixed4: Vec<Node4>,
     edges: Vec<EdgeVec>,
     offsets: Vec<u32>,
-    scratch: Vec<(f64, EdgeVec)>,
+    scratch: Vec<(f32, EdgeVec)>,
 }
 
 impl NeighborhoodGraph {
@@ -57,7 +57,7 @@ impl NeighborhoodGraph {
     pub(crate) fn rebuild(&mut self, dets: &[AlignedDetection], cfg: &AlignConfig) {
         let m = dets.len();
         let k = (cfg.graph_knn as usize).max(1);
-        let max_edge = cfg.graph_max_edge_m;
+        let max_edge = cfg.graph_max_edge_m as f32;
         let max_edge2 = max_edge * max_edge;
 
         if k <= 4 {
@@ -69,28 +69,24 @@ impl NeighborhoodGraph {
                 let si = dets[i].s_m;
                 let ni = dets[i].n_m;
 
-                let mut top_d2 = [f64::INFINITY; 4];
+                let mut top_d2 = [f32::INFINITY; 4];
                 let mut top_ev = [EdgeVec::default(); 4];
                 let mut count = 0usize;
                 let mut worst_idx = 0usize;
                 let mut worst_d2 = max_edge2;
 
-                // Helper closure inlined manually for left and right sliding windows.
                 let mut l = i;
                 while l > 0 {
                     l -= 1;
-                    let ds = dets[l].s_m - si;
+                    let ds = (dets[l].s_m - si) as f32;
                     let ds2 = ds * ds;
                     if ds2 > worst_d2 || -ds > max_edge {
                         break;
                     }
-                    let dn = dets[l].n_m - ni;
+                    let dn = (dets[l].n_m - ni) as f32;
                     let d2 = ds2 + dn * dn;
                     if d2 <= max_edge2 && d2 > 1e-12 {
-                        let ev = EdgeVec {
-                            ds: ds as f32,
-                            dn: dn as f32,
-                        };
+                        let ev = EdgeVec { ds, dn };
                         if count < k {
                             top_d2[count] = d2;
                             top_ev[count] = ev;
@@ -122,18 +118,15 @@ impl NeighborhoodGraph {
 
                 let mut r = i + 1;
                 while r < m {
-                    let ds = dets[r].s_m - si;
+                    let ds = (dets[r].s_m - si) as f32;
                     let ds2 = ds * ds;
                     if ds2 > worst_d2 || ds > max_edge {
                         break;
                     }
-                    let dn = dets[r].n_m - ni;
+                    let dn = (dets[r].n_m - ni) as f32;
                     let d2 = ds2 + dn * dn;
                     if d2 <= max_edge2 && d2 > 1e-12 {
-                        let ev = EdgeVec {
-                            ds: ds as f32,
-                            dn: dn as f32,
-                        };
+                        let ev = EdgeVec { ds, dn };
                         if count < k {
                             top_d2[count] = d2;
                             top_ev[count] = ev;
@@ -188,39 +181,27 @@ impl NeighborhoodGraph {
             let mut l = i;
             while l > 0 {
                 l -= 1;
-                let ds = dets[l].s_m - si;
+                let ds = (dets[l].s_m - si) as f32;
                 if -ds > max_edge {
                     break;
                 }
-                let dn = dets[l].n_m - ni;
+                let dn = (dets[l].n_m - ni) as f32;
                 let d2 = ds * ds + dn * dn;
                 if d2 <= max_edge2 && d2 > 1e-12 {
-                    self.scratch.push((
-                        d2,
-                        EdgeVec {
-                            ds: ds as f32,
-                            dn: dn as f32,
-                        },
-                    ));
+                    self.scratch.push((d2, EdgeVec { ds, dn }));
                 }
             }
 
             let mut r = i + 1;
             while r < m {
-                let ds = dets[r].s_m - si;
+                let ds = (dets[r].s_m - si) as f32;
                 if ds > max_edge {
                     break;
                 }
-                let dn = dets[r].n_m - ni;
+                let dn = (dets[r].n_m - ni) as f32;
                 let d2 = ds * ds + dn * dn;
                 if d2 <= max_edge2 && d2 > 1e-12 {
-                    self.scratch.push((
-                        d2,
-                        EdgeVec {
-                            ds: ds as f32,
-                            dn: dn as f32,
-                        },
-                    ));
+                    self.scratch.push((d2, EdgeVec { ds, dn }));
                 }
                 r += 1;
             }
@@ -268,20 +249,18 @@ impl NeighborhoodGraph {
         let n = slot_s.len();
         let sj = slot_s[slot_idx];
         let tol = cfg.graph_edge_tol_m;
-        let tol2 = tol * tol;
-        let inv_tol = 1.0 / tol;
-        let mut matched_weight = 0.0_f64;
+        let tol2 = (tol * tol) as f32;
+        let inv_tol = (1.0 / tol) as f32;
+        let mut matched_weight = 0.0_f32;
 
         for edge in det_edges {
-            let dn = edge.dn as f64;
-            let dn2 = dn * dn;
+            let dn2 = edge.dn * edge.dn;
             if dn2 > tol2 {
                 continue;
             }
             let ds = edge.ds as f64;
             let target_s = sj + ds;
 
-            // Local directional walk from `slot_idx` (typically 1-4 L1-hot steps, zero binary search).
             let best_err_s = if ds >= 0.0 {
                 let mut p = slot_idx + 1;
                 if p < n {
@@ -326,13 +305,17 @@ impl NeighborhoodGraph {
                 f64::INFINITY
             };
 
-            let err2 = best_err_s * best_err_s + dn2;
+            if best_err_s > tol {
+                continue;
+            }
+            let es = best_err_s as f32;
+            let err2 = es * es + dn2;
             if err2 <= tol2 {
-                matched_weight += 1.0 - 0.3 * (fast_sqrt_f32(err2 as f32) as f64 * inv_tol);
+                matched_weight += 1.0 - 0.3 * (fast_sqrt_f32(err2) * inv_tol);
             }
         }
 
-        (matched_weight / det_edges.len() as f64).clamp(0.0, 1.0)
+        ((matched_weight as f64) / det_edges.len() as f64).clamp(0.0, 1.0)
     }
 }
 

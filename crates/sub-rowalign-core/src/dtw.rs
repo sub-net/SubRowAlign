@@ -5,9 +5,11 @@
 use alloc::vec::Vec;
 
 use crate::frame::RowFrame;
-use crate::graph::{caliper_penalty, AlignedDetection, NeighborhoodGraph};
-use crate::math::fast_sqrt_f64;
-use crate::types::{AlignConfig, Assignment, MatchStatus, PlantingSlot};
+use crate::graph::{AlignedDetection, NeighborhoodGraph};
+use crate::math::{abs_f32, fast_sqrt_f32};
+use crate::types::{
+    AlignConfig, Assignment, MatchStatus, FLAG_EXPECTED_EMPTY, FLAG_KNOWN_REPLANT,
+};
 
 /// Output of Stage 3 sequence alignment.
 #[derive(Clone, Debug)]
@@ -61,8 +63,8 @@ impl DtwScratch {
 }
 
 #[inline(always)]
-fn slot_skip_cost(slot: &PlantingSlot, cfg: &AlignConfig) -> f64 {
-    if slot.is_expected_empty() || slot.is_known_replant() {
+fn slot_skip_cost_flags(flags: u8, cfg: &AlignConfig) -> f64 {
+    if (flags & (FLAG_EXPECTED_EMPTY | FLAG_KNOWN_REPLANT)) != 0 {
         cfg.expected_empty_gap_cost
     } else {
         cfg.gap_slot_cost
@@ -146,6 +148,8 @@ pub(crate) fn align_sequence_with_scratch(
 ) -> DtwOutput {
     let slots = frame.slots();
     let slot_s = frame.slot_s();
+    let slot_cal = frame.slot_caliper();
+    let slot_flags = frame.slot_flags();
     let m = dets.len();
     let n = slots.len();
 
@@ -164,6 +168,11 @@ pub(crate) fn align_sequence_with_scratch(
     };
 
     let spur = cfg.spurious_det_cost;
+    let inv_cal_sigma = if cfg.caliper_sigma_m > 0.0 {
+        (1.0 / cfg.caliper_sigma_m) as f32
+    } else {
+        0.0
+    };
 
     // Build sparse gated match edges sorted by (det_idx, slot_idx) using monotonic two-pointer scan.
     sc.edges.clear();
@@ -185,16 +194,28 @@ pub(crate) fn align_sequence_with_scratch(
         while hi < n && slot_s[hi] <= s_hi {
             hi += 1;
         }
+        let det_cal = if d.det.has_valid_caliper() {
+            d.det.caliper_m
+        } else {
+            0.0
+        };
+        let cross_term = cfg.weight_cross * d.n_m * d.n_m;
+
         for j in lo..hi {
             let ds = d.s_m - slot_s[j];
-            let dn = d.n_m;
             let g_score = graph.topology_score(i, j, frame, cfg);
-            let cal_pen = caliper_penalty(&d.det, &slots[j], cfg);
+            let s_cal = slot_cal[j];
+            let cal_pen = if det_cal > 0.0 && s_cal > 0.0 && inv_cal_sigma > 0.0 {
+                let z = abs_f32(det_cal - s_cal) * inv_cal_sigma;
+                (if z < 2.0 { z } else { 2.0 }) as f64
+            } else {
+                0.0
+            };
             let match_cost = cfg.weight_along * ds * ds
-                + cfg.weight_cross * dn * dn
+                + cross_term
                 + cfg.weight_graph * (1.0 - g_score)
                 + cfg.weight_caliper * cal_pen;
-            let gain = spur + slot_skip_cost(&slots[j], cfg) - match_cost;
+            let gain = spur + slot_skip_cost_flags(slot_flags[j], cfg) - match_cost;
             sc.edges.push(MatchEdge {
                 det_idx: i as u32,
                 slot_idx: j as u32,
@@ -321,6 +342,7 @@ pub(crate) fn align_sequence_with_scratch(
     } else {
         0.0
     };
+    let ambig_margin = cfg.ambiguity_margin_m as f32;
 
     let mut next_expected_slot = 0usize;
     let mut next_expected_det = 0usize;
@@ -349,24 +371,27 @@ pub(crate) fn align_sequence_with_scratch(
         let dn = d.n_m;
 
         // 1. Geometric distance margin: d(det_i, slot_second_best) - d(det_i, slot_j).
-        let d_best = fast_sqrt_f64(ds * ds + dn * dn);
-        let mut d_second2 = f64::INFINITY;
+        let ds_f = ds as f32;
+        let dn_f = dn as f32;
+        let dn2_f = dn_f * dn_f;
+        let d_best = fast_sqrt_f32(ds_f * ds_f + dn2_f);
+        let mut d_second2 = f32::INFINITY;
         let check_lo = sj.saturating_sub(2);
         let check_hi = (sj + 3).min(n);
         for (k, &sk) in slot_s.iter().enumerate().take(check_hi).skip(check_lo) {
             if k == sj {
                 continue;
             }
-            let dsk = d.s_m - sk;
-            let dk2 = dsk * dsk + dn * dn;
+            let dsk = (d.s_m - sk) as f32;
+            let dk2 = dsk * dsk + dn2_f;
             if dk2 < d_second2 {
                 d_second2 = dk2;
             }
         }
         let dist_margin_m = if d_second2.is_finite() {
-            (fast_sqrt_f64(d_second2) - d_best).max(0.0)
+            (fast_sqrt_f32(d_second2) - d_best).max(0.0)
         } else {
-            f64::INFINITY
+            f32::INFINITY
         };
 
         // 2. Exact second-best DP delta excluding edge e_idx = (di, sj).
@@ -391,7 +416,7 @@ pub(crate) fn align_sequence_with_scratch(
 
         let dp_delta = (opt_gain - best_alt_gain).max(0.0);
         let dp_margin_m = if inv_weight_along > 0.0 {
-            fast_sqrt_f64(dp_delta * inv_weight_along)
+            fast_sqrt_f32((dp_delta * inv_weight_along) as f32)
         } else {
             dist_margin_m
         };
@@ -402,8 +427,9 @@ pub(crate) fn align_sequence_with_scratch(
             dp_margin_m
         };
 
-        let is_replant = if slot.has_valid_caliper() && d.det.has_valid_caliper() {
-            let drop_ratio = (slot.prior_caliper_m - d.det.caliper_m) / slot.prior_caliper_m;
+        let s_cal = slot_cal[sj];
+        let is_replant = if s_cal > 0.0 && d.det.has_valid_caliper() {
+            let drop_ratio = (s_cal - d.det.caliper_m) / s_cal;
             drop_ratio > cfg.replant_drop_ratio
         } else {
             false
@@ -411,7 +437,7 @@ pub(crate) fn align_sequence_with_scratch(
 
         let status = if is_replant {
             MatchStatus::SuspectedReplant
-        } else if margin_to_next_m < cfg.ambiguity_margin_m {
+        } else if margin_to_next_m < ambig_margin {
             MatchStatus::Ambiguous
         } else {
             MatchStatus::Matched
@@ -420,10 +446,10 @@ pub(crate) fn align_sequence_with_scratch(
         assignments.push(Assignment {
             detection_id: d.det.detection_id,
             slot_id: slot.slot_id,
-            cross_track_m: dn as f32,
+            cross_track_m: dn_f,
             along_track_m: d.s_m as f32,
-            margin_to_next_m: margin_to_next_m as f32,
-            row_shift_residual_m: ds as f32,
+            margin_to_next_m,
+            row_shift_residual_m: ds_f,
             graph_score: edge.graph_score,
             status,
         });

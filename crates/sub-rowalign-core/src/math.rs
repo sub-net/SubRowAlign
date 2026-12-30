@@ -24,30 +24,44 @@ pub(crate) fn fast_floor_f32(x: f32) -> i32 {
     i - i32::from(x < i as f32)
 }
 
-/// Fast `sqrt(x)` for non-negative normal `f32` (< 2e-7 relative error, zero `libm` calls).
+/// Division-free fast reciprocal square root `1 / sqrt(x)` for positive normal `f32` (< 2e-6 rel err).
+#[inline(always)]
+pub(crate) fn fast_inv_sqrt_f32(x: f32) -> f32 {
+    let half_x = 0.5 * x;
+    let mut y = f32::from_bits(0x5f37_5a86 - (x.to_bits() >> 1));
+    y *= 1.5 - half_x * y * y;
+    y *= 1.5 - half_x * y * y;
+    y
+}
+
+/// Division-free fast `sqrt(x)` for non-negative normal `f32` (< 2e-6 rel err, zero `libm` calls).
 #[inline(always)]
 pub(crate) fn fast_sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
+    x * fast_inv_sqrt_f32(x)
+}
+
+/// Division-free full-precision `1 / sqrt(x)` for positive normal `f64` (< 1e-15 rel err).
+#[inline(always)]
+pub(crate) fn fast_inv_sqrt_f64(x: f64) -> f64 {
+    let half_x = 0.5 * x;
+    let mut y = f64::from_bits(0x5fe6_eb50_c7b5_37a9 - (x.to_bits() >> 1));
+    y *= 1.5 - half_x * y * y;
+    y *= 1.5 - half_x * y * y;
+    y *= 1.5 - half_x * y * y;
+    y *= 1.5 - half_x * y * y;
     y
 }
 
-/// Fast full-precision `sqrt(x)` for non-negative `f64` (< 1e-15 relative error, zero `libm` calls).
+/// Division-free full-precision `sqrt(x)` for non-negative `f64` (< 1e-15 rel err, zero `libm` calls).
 #[inline(always)]
 pub(crate) fn fast_sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
-    let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y
+    x * fast_inv_sqrt_f64(x)
 }
 
 /// Branchless simultaneous `(sin(x), cos(x))` for bounded angles `|x| <= 1e6` (< 1e-11 max error).
@@ -84,6 +98,26 @@ pub(crate) fn fast_sincos_f64(x: f64) -> (f64, f64) {
     let sin_val = if (q & 2) != 0 { -s_out } else { s_out };
     let cos_val = if ((q + 1) & 2) != 0 { -c_out } else { c_out };
     (sin_val, cos_val)
+}
+
+/// Fast `(sin(h), cos(h))` for small half-step angles `|h| <= 0.35` (< 1e-12 err), falling back
+/// to `fast_sincos_f64` for large turns.
+#[inline(always)]
+pub(crate) fn fast_sincos_small_f64(h: f64) -> (f64, f64) {
+    if abs_f64(h) <= 0.35 {
+        let h2 = h * h;
+        let s = h
+            * (1.0
+                + h2 * (-1.666_666_666_666_666_6e-1
+                    + h2 * (8.333_333_333_333_333e-3 - h2 * 1.984_126_984_126_984e-4)));
+        let c = 1.0
+            + h2 * (-0.5
+                + h2 * (4.166_666_666_666_666_4e-2
+                    + h2 * (-1.388_888_888_888_889e-3 + h2 * 2.480_158_730_158_73e-5)));
+        (s, c)
+    } else {
+        fast_sincos_f64(h)
+    }
 }
 
 /// Branchless fast `exp(x)` for non-positive inputs `x <= 0.0` (e.g. log-likelihood softmax).

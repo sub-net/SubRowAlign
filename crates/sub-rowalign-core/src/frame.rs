@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 
-use crate::math::{abs_f64 as math_abs_f64, fast_sqrt_f64};
+use crate::math::{abs_f64 as math_abs_f64, fast_inv_sqrt_f64};
 use crate::types::{AlignError, PlantingSlot};
 
 #[inline(always)]
@@ -45,6 +45,10 @@ pub struct RowFrame {
     slot_s: Vec<f64>,
     /// Chord projection `(slot - P_0) · t0` for each ordered slot.
     slot_chord_u: Vec<f64>,
+    /// Compact pre-validated caliper (`<= 0.0` if unknown) for cache-dense Stage 1/3 scoring.
+    slot_caliper: Vec<f32>,
+    /// Compact slot flag byte for cache-dense Stage 1/3 scoring.
+    slot_flags: Vec<u8>,
     /// Unit forward tangent `(tx, ty)` at each ordered slot.
     slot_tx: Vec<f64>,
     slot_ty: Vec<f64>,
@@ -77,7 +81,7 @@ impl RowFrame {
         let mut frame = Self::default();
         let mut seg_lens = Vec::with_capacity(input_slots.len().saturating_sub(1));
         let mut id_scratch = Vec::new();
-        frame.rebuild_from_slots(input_slots, &mut seg_lens, &mut id_scratch)?;
+        frame.rebuild_from_slots(input_slots, true, &mut seg_lens, &mut id_scratch)?;
         Ok(frame)
     }
 
@@ -85,6 +89,7 @@ impl RowFrame {
     pub(crate) fn rebuild_from_slots(
         &mut self,
         input_slots: &[PlantingSlot],
+        compute_median: bool,
         seg_lens: &mut Vec<f64>,
         id_scratch: &mut Vec<u64>,
     ) -> Result<(), AlignError> {
@@ -144,22 +149,37 @@ impl RowFrame {
         self.segments.reserve(n - 1);
         self.slot_s.clear();
         self.slot_s.reserve(n);
-        seg_lens.clear();
-        seg_lens.reserve(n - 1);
+        self.slot_caliper.clear();
+        self.slot_caliper.reserve(n);
+        self.slot_flags.clear();
+        self.slot_flags.reserve(n);
+        if compute_median {
+            seg_lens.clear();
+            seg_lens.reserve(n - 1);
+        }
 
         let mut cum_s = 0.0_f64;
         self.slot_s.push(0.0);
+        for slot in &self.slots {
+            self.slot_caliper.push(if slot.has_valid_caliper() {
+                slot.prior_caliper_m
+            } else {
+                0.0
+            });
+            self.slot_flags.push(slot.flags);
+        }
 
         for k in 0..(n - 1) {
             let a = self.slots[k];
             let b = self.slots[k + 1];
             let dx = b.x_m - a.x_m;
             let dy = b.y_m - a.y_m;
-            let len = fast_sqrt_f64(dx * dx + dy * dy);
-            if !len.is_finite() || len <= 1e-9 {
+            let d2 = dx * dx + dy * dy;
+            if !d2.is_finite() || d2 <= 1e-18 {
                 return Err(AlignError::DegenerateRowGeometry);
             }
-            let inv_len = 1.0 / len;
+            let inv_len = fast_inv_sqrt_f64(d2);
+            let len = d2 * inv_len;
             let tx = dx * inv_len;
             let ty = dy * inv_len;
             self.segments.push(RowSegment {
@@ -170,7 +190,9 @@ impl RowFrame {
                 len,
                 s0: cum_s,
             });
-            seg_lens.push(len);
+            if compute_median {
+                seg_lens.push(len);
+            }
             cum_s += len;
             self.slot_s.push(cum_s);
         }
@@ -184,12 +206,12 @@ impl RowFrame {
         let ay0 = self.slots[0].y_m;
         let chord_dx = self.slots[n - 1].x_m - ax0;
         let chord_dy = self.slots[n - 1].y_m - ay0;
-        let chord_len = fast_sqrt_f64(chord_dx * chord_dx + chord_dy * chord_dy);
-        let (tx0, ty0, has_chord) = if chord_len > 1e-9 {
-            let inv_cl = 1.0 / chord_len;
-            (chord_dx * inv_cl, chord_dy * inv_cl, true)
+        let chord_d2 = chord_dx * chord_dx + chord_dy * chord_dy;
+        let (tx0, ty0, chord_len, has_chord) = if chord_d2 > 1e-18 {
+            let inv_cl = fast_inv_sqrt_f64(chord_d2);
+            (chord_dx * inv_cl, chord_dy * inv_cl, chord_d2 * inv_cl, true)
         } else {
-            (self.segments[0].tx, self.segments[0].ty, false)
+            (self.segments[0].tx, self.segments[0].ty, 0.0, false)
         };
 
         self.slot_chord_u.clear();
@@ -229,7 +251,7 @@ impl RowFrame {
             }
         }
 
-        // Compute per-slot smoothed forward unit tangents.
+        // Compute per-slot smoothed forward unit tangents (division-free).
         self.slot_tx.clear();
         self.slot_ty.clear();
         if is_straight {
@@ -238,45 +260,46 @@ impl RowFrame {
         } else {
             self.slot_tx.reserve(n);
             self.slot_ty.reserve(n);
-            for k in 0..n {
-                let (tx, ty) = if k == 0 {
-                    (self.segments[0].tx, self.segments[0].ty)
-                } else if k == n - 1 {
-                    let last = self.segments[n - 2];
-                    (last.tx, last.ty)
+            self.slot_tx.push(self.segments[0].tx);
+            self.slot_ty.push(self.segments[0].ty);
+            for k in 1..(n - 1) {
+                let a = self.segments[k - 1];
+                let b = self.segments[k];
+                let sx = a.tx + b.tx;
+                let sy = a.ty + b.ty;
+                let n2 = sx * sx + sy * sy;
+                if n2 > 1e-18 {
+                    let inv_n = fast_inv_sqrt_f64(n2);
+                    self.slot_tx.push(sx * inv_n);
+                    self.slot_ty.push(sy * inv_n);
                 } else {
-                    let a = self.segments[k - 1];
-                    let b = self.segments[k];
-                    let sx = a.tx + b.tx;
-                    let sy = a.ty + b.ty;
-                    let norm = fast_sqrt_f64(sx * sx + sy * sy);
-                    if norm > 1e-9 {
-                        let inv_n = 1.0 / norm;
-                        (sx * inv_n, sy * inv_n)
-                    } else {
-                        (b.tx, b.ty)
-                    }
-                };
-                self.slot_tx.push(tx);
-                self.slot_ty.push(ty);
+                    self.slot_tx.push(b.tx);
+                    self.slot_ty.push(b.ty);
+                }
             }
+            let last = self.segments[n - 2];
+            self.slot_tx.push(last.tx);
+            self.slot_ty.push(last.ty);
         }
 
-        // O(N) median consecutive slot spacing via selection.
-        let m_len = seg_lens.len();
-        let mid = m_len / 2;
-        let median_spacing_m = if m_len % 2 == 1 {
-            *seg_lens
-                .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
-                .1
+        let median_spacing_m = if compute_median {
+            let m_len = seg_lens.len();
+            let mid = m_len / 2;
+            if m_len % 2 == 1 {
+                *seg_lens
+                    .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+                    .1
+            } else {
+                let (left, hi_val, _) = seg_lens.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+                let hi = *hi_val;
+                let lo = left
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, |acc, v| if v > acc { v } else { acc });
+                0.5 * (lo + hi)
+            }
         } else {
-            let (left, hi_val, _) = seg_lens.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            let hi = *hi_val;
-            let lo = left
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, |acc, v| if v > acc { v } else { acc });
-            0.5 * (lo + hi)
+            cum_s / ((n - 1) as f64)
         };
 
         self.is_straight = is_straight;
@@ -330,19 +353,12 @@ impl RowFrame {
     }
 
     /// Exact outward chord-bounded segment search starting from initial segment `k0`.
-    ///
-    /// Because `(tx0, ty0)` is a unit vector and `slot_chord_u` is strictly increasing,
-    /// any point on segment `k` lies within `[slot_chord_u[k], slot_chord_u[k+1]]` along the
-    /// chord (with segment 0 bounded above by `slot_chord_u[1]` and the last segment bounded
-    /// below by `slot_chord_u[num_segs - 1]`). Expansion terminates as soon as the chord
-    /// distance alone exceeds `best_d2`, yielding bit-identical exactness in O(1) amortized steps.
     #[inline]
     fn project_chord_monotonic_from(&self, x_m: f64, y_m: f64, u_q: f64, k0: usize) -> (RowCoord, usize) {
         let num_segs = self.segments.len();
         let (mut best_d2, mut best_s, mut best_n) = self.eval_segment(k0, x_m, y_m);
         let mut best_k = k0;
 
-        // Expand right (k > k0): tie-breaker prefers smaller k, so strict `<` is exact.
         let mut k = k0 + 1;
         while k < num_segs {
             let du = self.slot_chord_u[k] - u_q;
@@ -359,7 +375,6 @@ impl RowFrame {
             k += 1;
         }
 
-        // Expand left (k < k0): tie-breaker prefers smaller k, so `<=` on exact tie is exact.
         let mut kl = k0;
         while kl > 0 {
             kl -= 1;
@@ -440,7 +455,6 @@ impl RowFrame {
             let num_segs = self.segments.len();
             let mut k0 = (*hint).min(num_segs - 1);
 
-            // Walk locally up to 8 steps from `hint`; fall back to binary search on large jumps.
             let mut steps = 0u8;
             if u_q >= self.slot_chord_u[k0 + 1] {
                 while k0 + 1 < num_segs && u_q >= self.slot_chord_u[k0 + 1] {
@@ -579,6 +593,16 @@ impl RowFrame {
     #[inline]
     pub(crate) fn slot_chord_u(&self) -> &[f64] {
         &self.slot_chord_u
+    }
+
+    #[inline]
+    pub(crate) fn slot_caliper(&self) -> &[f32] {
+        &self.slot_caliper
+    }
+
+    #[inline]
+    pub(crate) fn slot_flags(&self) -> &[u8] {
+        &self.slot_flags
     }
 
     #[inline]

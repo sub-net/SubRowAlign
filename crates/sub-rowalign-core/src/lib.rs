@@ -149,8 +149,9 @@ pub fn align_row_with_scratch(
     ws: &mut RowAlignWorkspace,
 ) -> Result<RowAlignResult, AlignError> {
     validate_config(cfg)?;
+    let need_median = cfg.nominal_spacing_m <= 0.0;
     ws.frame
-        .rebuild_from_slots(slots, &mut ws.seg_lens, &mut ws.id_scratch)?;
+        .rebuild_from_slots(slots, need_median, &mut ws.seg_lens, &mut ws.id_scratch)?;
 
     let spacing_m = if cfg.nominal_spacing_m > 0.0 {
         cfg.nominal_spacing_m
@@ -191,17 +192,45 @@ pub fn align_row_with_scratch(
 
     if stage1.use_se2 {
         let mut proj_hint = 0usize;
-        for det in detections {
-            let (ax, ay) = stage1.se2.apply(det.x_m, det.y_m);
-            let proj = ws.frame.project_unchecked_hinted(ax, ay, &mut proj_hint);
-            if frame::abs_f64(proj.cross_track_m) <= cfg.max_cross_track_m {
-                ws.aligned_dets.push(graph::AlignedDetection {
-                    det: *det,
-                    s_m: proj.along_track_m,
-                    n_m: proj.cross_track_m,
-                });
-            } else {
-                ws.out_of_corridor_ids.push(det.detection_id);
+        if ws.frame.is_chord_monotonic() && ws.frame.max_chord_dev_m() <= 0.15 {
+            // Fast affine pre-reject of clearly out-of-corridor detections before polyline projection.
+            let (ax0, ay0, tx0, ty0) = ws.frame.chord_basis();
+            let a_ux = stage1.se2.cos_t * tx0 + stage1.se2.sin_t * ty0;
+            let a_uy = -stage1.se2.sin_t * tx0 + stage1.se2.cos_t * ty0;
+            let b_n = -(stage1.se2.tx_m - ax0) * ty0 + (stage1.se2.ty_m - ay0) * tx0;
+            let n_pre_gate = cfg.max_cross_track_m + 0.20;
+
+            for det in detections {
+                let n_approx = -a_uy * det.x_m + a_ux * det.y_m + b_n;
+                if frame::abs_f64(n_approx) > n_pre_gate {
+                    ws.out_of_corridor_ids.push(det.detection_id);
+                    continue;
+                }
+                let (ax, ay) = stage1.se2.apply(det.x_m, det.y_m);
+                let proj = ws.frame.project_unchecked_hinted(ax, ay, &mut proj_hint);
+                if frame::abs_f64(proj.cross_track_m) <= cfg.max_cross_track_m {
+                    ws.aligned_dets.push(graph::AlignedDetection {
+                        det: *det,
+                        s_m: proj.along_track_m,
+                        n_m: proj.cross_track_m,
+                    });
+                } else {
+                    ws.out_of_corridor_ids.push(det.detection_id);
+                }
+            }
+        } else {
+            for det in detections {
+                let (ax, ay) = stage1.se2.apply(det.x_m, det.y_m);
+                let proj = ws.frame.project_unchecked_hinted(ax, ay, &mut proj_hint);
+                if frame::abs_f64(proj.cross_track_m) <= cfg.max_cross_track_m {
+                    ws.aligned_dets.push(graph::AlignedDetection {
+                        det: *det,
+                        s_m: proj.along_track_m,
+                        n_m: proj.cross_track_m,
+                    });
+                } else {
+                    ws.out_of_corridor_ids.push(det.detection_id);
+                }
             }
         }
     } else {
@@ -220,12 +249,23 @@ pub fn align_row_with_scratch(
         }
     }
 
-    // Sort in-corridor detections monotonically by aligned along-track coordinate.
-    ws.aligned_dets.sort_by(|a, b| {
-        a.s_m
-            .total_cmp(&b.s_m)
-            .then_with(|| a.det.detection_id.cmp(&b.det.detection_id))
-    });
+    // Sort in-corridor detections monotonically by aligned along-track coordinate (skip if already sorted).
+    let mut dets_sorted = true;
+    for w in ws.aligned_dets.windows(2) {
+        if w[1].s_m < w[0].s_m
+            || (w[1].s_m == w[0].s_m && w[1].det.detection_id < w[0].det.detection_id)
+        {
+            dets_sorted = false;
+            break;
+        }
+    }
+    if !dets_sorted {
+        ws.aligned_dets.sort_by(|a, b| {
+            a.s_m
+                .total_cmp(&b.s_m)
+                .then_with(|| a.det.detection_id.cmp(&b.det.detection_id))
+        });
+    }
 
     // Stage 2: Build k-NN spatial neighborhood graph.
     ws.graph.rebuild(&ws.aligned_dets, cfg);

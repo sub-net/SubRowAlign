@@ -5,35 +5,37 @@
 //! and robot-frame trunk observations (`+x` forward, `+y` left) with optional caliper widths.
 //!
 //! Performance architecture (safe `#![no_std]` + `#![forbid(unsafe_code)]`):
-//! - Structure-of-Arrays (SoA) particle layout with 4-wide/8-wide chunked SIMD-friendly loops.
-//! - Compact 16-byte `f32` spatial grid slots relative to map origin `(origin_x, origin_y)` with
-//!   center-cell-first search, exact AABB distance early-exit, and zero `libm::floor` calls.
-//! - Quadratic Huber core with zero `sqrt` calls on >95% of inlier matches.
-//! - Cached `(cos_t, sin_t)` and direct `log_w` tracking (zero per-particle `libm::sin`/`cos`/`log`).
-//! - Deterministic 128-layer Ziggurat `N(0, 1)` Gaussian PRNG (~98.5% fast path).
+//! - Pre-dilated 1-cell dense spatial grid: each cell directly stores the contiguous slice of
+//!   all 16-byte `f32` `GridSlot`s within `max_obs_dist_m` of its AABB (sorted by distance to cell
+//!   center), turning every `(particle, obs)` lookup into ONE direct array index with zero `3x3`
+//!   cell loops, zero `libm::floor` calls, and 100% mathematical equivalence (`GridStorage::Hashed`
+//!   fallback for huge/sparse maps).
+//! - Structure-of-Arrays (SoA) particle layout with 8-wide `predict` (1-trig half-step angle
+//!   addition + 128-layer Ziggurat normals), 4-wide `evaluate_tempered_weights` (`fast_exp_neg_f64`
+//!   + direct `log_w`), and 4-wide `compute_estimate_soa` (zero trig calls).
+//! - Hoisted caliper vs pos-only cell evaluators with zero-`sqrt` quadratic Huber core.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::{PI, TAU};
 
 use crate::math::{
-    abs_f32, abs_f64, fast_exp_neg_f64, fast_floor_f32, fast_sincos_f64, fast_sqrt_f32,
-    fast_sqrt_f64, FastRng,
+    abs_f32, abs_f64, fast_exp_neg_f64, fast_floor_f32, fast_sincos_f64, fast_sincos_small_f64,
+    fast_sqrt_f32, fast_sqrt_f64, FastRng,
 };
 use crate::types::{
     AlignError, LocalTrunkObs, OdomStep, Particle, PlantingSlot, Pose2D, PoseEstimate, PoseStd,
     SeeTreeConfig,
 };
 
-/// Maximum cell count for the direct-indexed dense 2D spatial grid before falling back
+/// Maximum cell count for the pre-dilated 1-cell dense spatial grid before falling back
 /// to an open-addressed spatial hash table.
-const MAX_DENSE_GRID_CELLS: u64 = 131_072;
+const MAX_DILATED_GRID_CELLS: u64 = 65_536;
+const MAX_DILATED_INPUT_SLOTS: usize = 20_000;
 
 /// Huber transition threshold in standard deviations for trunk position and caliper residuals.
 const HUBER_DELTA_F32: f32 = 2.5;
 const HALF_HUBER_DELTA_F32: f32 = 0.5 * HUBER_DELTA_F32;
-const HUBER_QUAD_CAP_F32: f32 = 0.5 * HUBER_DELTA_F32 * HUBER_DELTA_F32;
-const INV_HUBER_DELTA_F32: f32 = 1.0 / HUBER_DELTA_F32;
 const NO_ROW: u32 = u32::MAX;
 
 /// Compact 16-byte cache-friendly catalog planting slot in local `f32` coordinates relative
@@ -56,23 +58,25 @@ struct HashBucket {
 
 #[derive(Clone, Debug)]
 enum GridStorage {
-    Dense {
-        nx: i32,
-        ny: i32,
+    /// Pre-dilated 1-cell dense grid: cell `(cx, cy)` directly contains every `GridSlot` whose
+    /// Euclidean distance to the cell AABB is `<= max_obs_dist_m`.
+    DilatedDense {
+        nx: u32,
+        ny: u32,
         offsets: Vec<u32>,
     },
+    /// Open-addressed 2D spatial hash fallback for very large or sparse maps.
     Hashed {
         mask: usize,
         buckets: Vec<HashBucket>,
     },
 }
 
-/// O(1) 2D spatial grid hash built from catalog `PlantingSlot`s in local `f32` coordinates.
+/// O(1) 2D spatial grid built from catalog `PlantingSlot`s in local `f32` coordinates.
 #[derive(Clone, Debug)]
 struct SpatialGrid {
     origin_x: f64,
     origin_y: f64,
-    cell_m: f32,
     inv_cell_m: f32,
     slots: Vec<GridSlot>,
     storage: GridStorage,
@@ -96,7 +100,6 @@ fn hash_cell_key(key: u64) -> usize {
 struct MatchParams {
     max_dist_m: f32,
     max_dist_sq: f32,
-    sigma_pos_sq: f32,
     inv_sigma_pos: f32,
     inv_sigma_pos2: f32,
     huber_pos_sq: f32,
@@ -114,31 +117,11 @@ impl MatchParams {
         Self {
             max_dist_m,
             max_dist_sq: max_dist_m * max_dist_m,
-            sigma_pos_sq: sigma_pos * sigma_pos,
             inv_sigma_pos,
             inv_sigma_pos2: inv_sigma_pos * inv_sigma_pos,
             huber_pos_sq: huber_pos * huber_pos,
             inv_sigma_width: 1.0 / (cfg.sigma_width_m as f32),
             outlier_nll_floor: cfg.outlier_nll_floor as f32,
-        }
-    }
-
-    /// Maximum squared position distance that could possibly yield `nll_pos < best_nll`.
-    #[inline(always)]
-    fn pos_d2_cap(&self, best_nll: f32) -> f32 {
-        let cap = if best_nll <= HUBER_QUAD_CAP_F32 {
-            2.0 * best_nll * self.sigma_pos_sq
-        } else {
-            let r = best_nll * INV_HUBER_DELTA_F32 + HALF_HUBER_DELTA_F32;
-            let d = r / self.inv_sigma_pos;
-            d * d
-        };
-        // Tiny 1e-4 safety margin prevents f32 boundary rounding from skipping an exact tie.
-        let padded = cap * 1.0001 + 1e-7;
-        if padded < self.max_dist_sq {
-            padded
-        } else {
-            self.max_dist_sq
         }
     }
 }
@@ -154,131 +137,202 @@ fn huber_nll_f32(r: f32) -> f32 {
     }
 }
 
-/// Evaluates one spatial grid cell slice against query `(wx, wy, obs_caliper)` and updates best.
+/// Evaluates a contiguous dilated cell slice with caliper likelihood (hoisted branch).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn eval_cell_slots(
+fn eval_cell_caliper(
     cell_slots: &[GridSlot],
     wx: f32,
     wy: f32,
     obs_caliper: f32,
-    has_obs_caliper: bool,
     mp: &MatchParams,
-    best_nll: &mut f32,
-    best_pos_d2_cap: &mut f32,
-    best_row: &mut u32,
-    best_d2: &mut f32,
+    best: &mut (f32, u32, f32),
 ) {
+    let max_d2 = mp.max_dist_sq;
+    let huber_sq = mp.huber_pos_sq;
+    let inv_sp2 = mp.inv_sigma_pos2;
+    let inv_sp = mp.inv_sigma_pos;
+    let inv_sw = mp.inv_sigma_width;
+
+    let mut best_nll = best.0;
+    let mut best_row = best.1;
+    let mut best_d2 = best.2;
+
     for slot in cell_slots {
         let dx = wx - slot.x_rel;
         let dy = wy - slot.y_rel;
         let d2 = dx * dx + dy * dy;
-        if d2 > *best_pos_d2_cap {
+        if d2 > max_d2 {
             continue;
         }
-        // Quadratic Huber core avoids sqrt completely (>95% of all inlier hits).
-        let nll_pos = if d2 <= mp.huber_pos_sq {
-            0.5 * d2 * mp.inv_sigma_pos2
+        let nll_pos = if d2 <= huber_sq {
+            0.5 * d2 * inv_sp2
         } else {
-            HUBER_DELTA_F32 * (fast_sqrt_f32(d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
+            HUBER_DELTA_F32 * (fast_sqrt_f32(d2) * inv_sp - HALF_HUBER_DELTA_F32)
         };
-        if nll_pos >= *best_nll {
+        if nll_pos >= best_nll {
             continue;
         }
-        let nll_w = if has_obs_caliper {
-            if slot.prior_caliper_m > 0.0 {
-                huber_nll_f32((obs_caliper - slot.prior_caliper_m) * mp.inv_sigma_width)
-            } else {
-                0.5
-            }
+        let nll_w = if slot.prior_caliper_m > 0.0 {
+            huber_nll_f32((obs_caliper - slot.prior_caliper_m) * inv_sw)
         } else {
-            0.0
+            0.5
         };
         let nll = nll_pos + nll_w;
-        if nll < *best_nll {
-            *best_nll = nll;
-            *best_row = slot.row_id;
-            *best_d2 = d2;
-            *best_pos_d2_cap = mp.pos_d2_cap(nll);
+        if nll < best_nll {
+            best_nll = nll;
+            best_row = slot.row_id;
+            best_d2 = d2;
+        }
+    }
+
+    *best = (best_nll, best_row, best_d2);
+}
+
+/// Evaluates a contiguous dilated cell slice without caliper (position-only, minimal branches).
+#[inline(always)]
+fn eval_cell_pos_only(
+    cell_slots: &[GridSlot],
+    wx: f32,
+    wy: f32,
+    mp: &MatchParams,
+    best: &mut (f32, u32, f32),
+) {
+    let mut best_local_d2 = best.2;
+    let mut found_row = best.1;
+
+    for slot in cell_slots {
+        let dx = wx - slot.x_rel;
+        let dy = wy - slot.y_rel;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_local_d2 {
+            best_local_d2 = d2;
+            found_row = slot.row_id;
+        }
+    }
+
+    if found_row != best.1 || best_local_d2 < best.2 {
+        let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
+            0.5 * best_local_d2 * mp.inv_sigma_pos2
+        } else {
+            HUBER_DELTA_F32 * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
+        };
+        if nll_pos < best.0 {
+            *best = (nll_pos, found_row, best_local_d2);
         }
     }
 }
 
 impl SpatialGrid {
-    fn build(input_slots: &[PlantingSlot], cell_m: f64) -> Self {
+    fn build(input_slots: &[PlantingSlot], cfg: &SeeTreeConfig) -> Self {
         let has_occupied = input_slots.iter().any(|s| !s.is_expected_empty());
+        let r = cfg.max_obs_dist_m;
+        let r_f32 = r as f32;
+        let r2_pad = r_f32 * r_f32 * 1.0005 + 1e-6;
 
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut occ_count = 0usize;
+
         for s in input_slots {
             if has_occupied && s.is_expected_empty() {
                 continue;
             }
+            occ_count += 1;
             if s.x_m < min_x {
                 min_x = s.x_m;
+            }
+            if s.x_m > max_x {
+                max_x = s.x_m;
             }
             if s.y_m < min_y {
                 min_y = s.y_m;
             }
+            if s.y_m > max_y {
+                max_y = s.y_m;
+            }
         }
-        if !min_x.is_finite() {
+        if occ_count == 0 || !min_x.is_finite() {
             min_x = 0.0;
             min_y = 0.0;
+            max_x = 0.0;
+            max_y = 0.0;
         }
 
-        let origin_x = min_x;
-        let origin_y = min_y;
-        let cell_f32 = cell_m as f32;
-        let inv_cell_f32 = 1.0 / cell_f32;
-        let inv_cell_f64 = 1.0 / cell_m;
+        // Choose fine cell size for 1-cell pre-dilated lookup so each cell holds ~1-4 slots.
+        let dilated_cell_m = r.min(cfg.grid_cell_m).clamp(0.4, 1.0);
+        let origin_x_dil = min_x - r;
+        let origin_y_dil = min_y - r;
+        let span_x_m = (max_x - min_x) + 2.0 * r;
+        let span_y_m = (max_y - min_y) + 2.0 * r;
+        let nx_u64 = (libm::floor(span_x_m / dilated_cell_m) as i64 + 1).max(1) as u64;
+        let ny_u64 = (libm::floor(span_y_m / dilated_cell_m) as i64 + 1).max(1) as u64;
+        let total_cells = nx_u64.saturating_mul(ny_u64);
 
-        let mut tagged: Vec<(i32, i32, GridSlot)> = Vec::with_capacity(input_slots.len());
-        let mut max_cx = 0i32;
-        let mut max_cy = 0i32;
-
-        for s in input_slots {
-            if has_occupied && s.is_expected_empty() {
-                continue;
-            }
-            let x_rel_64 = s.x_m - origin_x;
-            let y_rel_64 = s.y_m - origin_y;
-            let cx = libm::floor(x_rel_64 * inv_cell_f64) as i32;
-            let cy = libm::floor(y_rel_64 * inv_cell_f64) as i32;
-            if cx > max_cx {
-                max_cx = cx;
-            }
-            if cy > max_cy {
-                max_cy = cy;
-            }
-            let cal = if s.has_valid_caliper() {
-                s.prior_caliper_m
-            } else {
-                0.0
-            };
-            tagged.push((
-                cx,
-                cy,
-                GridSlot {
-                    x_rel: x_rel_64 as f32,
-                    y_rel: y_rel_64 as f32,
-                    prior_caliper_m: cal,
-                    row_id: s.row_id,
-                },
-            ));
-        }
-
-        let span_x = (max_cx as i64 + 1).max(1) as u64;
-        let span_y = (max_cy as i64 + 1).max(1) as u64;
-        let total_cells = span_x.saturating_mul(span_y);
-
-        if total_cells <= MAX_DENSE_GRID_CELLS {
-            let nx = span_x as i32;
-            let ny = span_y as i32;
+        if total_cells <= MAX_DILATED_GRID_CELLS && occ_count <= MAX_DILATED_INPUT_SLOTS {
+            let nx = nx_u64 as u32;
+            let ny = ny_u64 as u32;
+            let nx_i = nx as i32;
+            let ny_i = ny as i32;
+            let cell_f32 = dilated_cell_m as f32;
+            let inv_cell_f32 = 1.0 / cell_f32;
             let cell_count = total_cells as usize;
+
+            let mut local_slots = Vec::with_capacity(occ_count);
+            for s in input_slots {
+                if has_occupied && s.is_expected_empty() {
+                    continue;
+                }
+                local_slots.push(GridSlot {
+                    x_rel: (s.x_m - origin_x_dil) as f32,
+                    y_rel: (s.y_m - origin_y_dil) as f32,
+                    prior_caliper_m: if s.has_valid_caliper() {
+                        s.prior_caliper_m
+                    } else {
+                        0.0
+                    },
+                    row_id: s.row_id,
+                });
+            }
+
+            // Pass 1: count slots whose circle of radius `r` intersects each cell's AABB.
             let mut counts = vec![0u32; cell_count];
-            for &(cx, cy, _) in &tagged {
-                let idx = (cy * nx + cx) as usize;
-                counts[idx] += 1;
+            for gs in &local_slots {
+                let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
+                let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
+                let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
+                let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
+                for cy in cy0..=cy1 {
+                    let y_lo = (cy as f32) * cell_f32;
+                    let y_hi = y_lo + cell_f32;
+                    let dy = if gs.y_rel < y_lo {
+                        y_lo - gs.y_rel
+                    } else if gs.y_rel > y_hi {
+                        gs.y_rel - y_hi
+                    } else {
+                        0.0
+                    };
+                    let dy2 = dy * dy;
+                    if dy2 > r2_pad {
+                        continue;
+                    }
+                    let row_base = (cy as usize) * (nx as usize);
+                    for cx in cx0..=cx1 {
+                        let x_lo = (cx as f32) * cell_f32;
+                        let x_hi = x_lo + cell_f32;
+                        let dx = if gs.x_rel < x_lo {
+                            x_lo - gs.x_rel
+                        } else if gs.x_rel > x_hi {
+                            gs.x_rel - x_hi
+                        } else {
+                            0.0
+                        };
+                        if dx * dx + dy2 <= r2_pad {
+                            counts[row_base + cx as usize] += 1;
+                        }
+                    }
+                }
             }
 
             let mut offsets = vec![0u32; cell_count + 1];
@@ -289,63 +343,150 @@ impl SpatialGrid {
             }
             offsets[cell_count] = running;
 
+            // Pass 2: fill contiguous dilated cell slices.
             let mut cursor = offsets[..cell_count].to_vec();
-            let mut slots = vec![GridSlot::default(); tagged.len()];
-            for (cx, cy, gs) in tagged {
-                let idx = (cy * nx + cx) as usize;
-                let dst = cursor[idx] as usize;
-                slots[dst] = gs;
-                cursor[idx] += 1;
+            let mut slots = vec![GridSlot::default(); running as usize];
+            for gs in &local_slots {
+                let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
+                let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
+                let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
+                let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
+                for cy in cy0..=cy1 {
+                    let y_lo = (cy as f32) * cell_f32;
+                    let y_hi = y_lo + cell_f32;
+                    let dy = if gs.y_rel < y_lo {
+                        y_lo - gs.y_rel
+                    } else if gs.y_rel > y_hi {
+                        gs.y_rel - y_hi
+                    } else {
+                        0.0
+                    };
+                    let dy2 = dy * dy;
+                    if dy2 > r2_pad {
+                        continue;
+                    }
+                    let row_base = (cy as usize) * (nx as usize);
+                    for cx in cx0..=cx1 {
+                        let x_lo = (cx as f32) * cell_f32;
+                        let x_hi = x_lo + cell_f32;
+                        let dx = if gs.x_rel < x_lo {
+                            x_lo - gs.x_rel
+                        } else if gs.x_rel > x_hi {
+                            gs.x_rel - x_hi
+                        } else {
+                            0.0
+                        };
+                        if dx * dx + dy2 <= r2_pad {
+                            let idx = row_base + cx as usize;
+                            let dst = cursor[idx] as usize;
+                            slots[dst] = *gs;
+                            cursor[idx] += 1;
+                        }
+                    }
+                }
             }
 
-            Self {
-                origin_x,
-                origin_y,
-                cell_m: cell_f32,
+            // Sort each non-trivial cell's slice by squared distance to cell center so the most
+            // likely match is checked first (maximizes early `nll_pos >= best_nll` pruning).
+            for cy in 0..ny {
+                let cy_mid = (cy as f32 + 0.5) * cell_f32;
+                let row_base = (cy as usize) * (nx as usize);
+                for cx in 0..nx {
+                    let idx = row_base + cx as usize;
+                    let start = offsets[idx] as usize;
+                    let end = offsets[idx + 1] as usize;
+                    if end - start > 1 {
+                        let cx_mid = (cx as f32 + 0.5) * cell_f32;
+                        slots[start..end].sort_unstable_by(|a, b| {
+                            let da = (a.x_rel - cx_mid) * (a.x_rel - cx_mid)
+                                + (a.y_rel - cy_mid) * (a.y_rel - cy_mid);
+                            let db = (b.x_rel - cx_mid) * (b.x_rel - cx_mid)
+                                + (b.y_rel - cy_mid) * (b.y_rel - cy_mid);
+                            da.total_cmp(&db)
+                        });
+                    }
+                }
+            }
+
+            return Self {
+                origin_x: origin_x_dil,
+                origin_y: origin_y_dil,
                 inv_cell_m: inv_cell_f32,
                 slots,
-                storage: GridStorage::Dense { nx, ny, offsets },
-            }
-        } else {
-            tagged.sort_unstable_by_key(|&(cx, cy, _)| pack_cell_key(cx, cy));
-            let mut slots = Vec::with_capacity(tagged.len());
-            let mut runs: Vec<(u64, u32, u32)> = Vec::new();
-            let mut i = 0usize;
-            while i < tagged.len() {
-                let key = pack_cell_key(tagged[i].0, tagged[i].1);
-                let start = i as u32;
-                while i < tagged.len() && pack_cell_key(tagged[i].0, tagged[i].1) == key {
-                    slots.push(tagged[i].2);
-                    i += 1;
-                }
-                runs.push((key, start, i as u32));
-            }
+                storage: GridStorage::DilatedDense { nx, ny, offsets },
+            };
+        }
 
-            let cap = (runs.len().saturating_mul(2)).next_power_of_two().max(16);
-            let mask = cap - 1;
-            let mut buckets = vec![HashBucket::default(); cap];
-            for (key, start, end) in runs {
-                let mut pos = hash_cell_key(key) & mask;
-                while buckets[pos].end != 0 {
-                    pos = (pos + 1) & mask;
-                }
-                buckets[pos] = HashBucket { key, start, end };
-            }
+        // Open-addressed spatial hash fallback for huge/sparse maps.
+        let hash_cell_m = cfg.grid_cell_m.max(r);
+        let inv_cell_f64 = 1.0 / hash_cell_m;
+        let inv_cell_f32 = inv_cell_f64 as f32;
+        let origin_x = min_x;
+        let origin_y = min_y;
 
-            Self {
-                origin_x,
-                origin_y,
-                cell_m: cell_f32,
-                inv_cell_m: inv_cell_f32,
-                slots,
-                storage: GridStorage::Hashed { mask, buckets },
+        let mut tagged: Vec<(i32, i32, GridSlot)> = Vec::with_capacity(occ_count);
+        for s in input_slots {
+            if has_occupied && s.is_expected_empty() {
+                continue;
             }
+            let xr = s.x_m - origin_x;
+            let yr = s.y_m - origin_y;
+            let cx = libm::floor(xr * inv_cell_f64) as i32;
+            let cy = libm::floor(yr * inv_cell_f64) as i32;
+            tagged.push((
+                cx,
+                cy,
+                GridSlot {
+                    x_rel: xr as f32,
+                    y_rel: yr as f32,
+                    prior_caliper_m: if s.has_valid_caliper() {
+                        s.prior_caliper_m
+                    } else {
+                        0.0
+                    },
+                    row_id: s.row_id,
+                },
+            ));
+        }
+
+        tagged.sort_unstable_by_key(|&(cx, cy, _)| pack_cell_key(cx, cy));
+        let mut slots = Vec::with_capacity(tagged.len());
+        let mut runs: Vec<(u64, u32, u32)> = Vec::new();
+        let mut i = 0usize;
+        while i < tagged.len() {
+            let key = pack_cell_key(tagged[i].0, tagged[i].1);
+            let start = i as u32;
+            while i < tagged.len() && pack_cell_key(tagged[i].0, tagged[i].1) == key {
+                slots.push(tagged[i].2);
+                i += 1;
+            }
+            runs.push((key, start, i as u32));
+        }
+
+        let cap = (runs.len().saturating_mul(2)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut buckets = vec![HashBucket::default(); cap];
+        for (key, start, end) in runs {
+            let mut pos = hash_cell_key(key) & mask;
+            while buckets[pos].end != 0 {
+                pos = (pos + 1) & mask;
+            }
+            buckets[pos] = HashBucket { key, start, end };
+        }
+
+        Self {
+            origin_x,
+            origin_y,
+            inv_cell_m: inv_cell_f32,
+            slots,
+            storage: GridStorage::Hashed { mask, buckets },
         }
     }
 
     /// Finds the best matching slot within `mp.max_dist_m` minimizing joint position + caliper NLL.
     ///
-    /// Uses center-cell-first traversal and exact AABB distance pruning on neighbor cells.
+    /// On the pre-dilated dense grid, this performs ONE direct cell lookup with zero `floor`
+    /// calls and zero neighbor-cell loops.
     #[inline(always)]
     fn best_match_f32(
         &self,
@@ -355,92 +496,24 @@ impl SpatialGrid {
         has_obs_caliper: bool,
         mp: &MatchParams,
     ) -> (f32, u32, f32) {
-        let mut best_nll = mp.outlier_nll_floor;
-        let mut best_pos_d2_cap = mp.max_dist_sq;
-        let mut best_row = NO_ROW;
-        let mut best_d2 = mp.max_dist_sq;
+        let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
 
         match &self.storage {
-            GridStorage::Dense { nx, ny, offsets } => {
-                let min_cx = fast_floor_f32((wx - mp.max_dist_m) * self.inv_cell_m).max(0);
-                let max_cx = fast_floor_f32((wx + mp.max_dist_m) * self.inv_cell_m).min(*nx - 1);
-                if min_cx > max_cx {
-                    return (best_nll, NO_ROW, best_d2);
-                }
-                let min_cy = fast_floor_f32((wy - mp.max_dist_m) * self.inv_cell_m).max(0);
-                let max_cy = fast_floor_f32((wy + mp.max_dist_m) * self.inv_cell_m).min(*ny - 1);
-                if min_cy > max_cy {
-                    return (best_nll, NO_ROW, best_d2);
-                }
-
-                // 1. Check home cell first so `best_pos_d2_cap` shrinks tightly before neighbors.
-                let cx0 = fast_floor_f32(wx * self.inv_cell_m);
-                let cy0 = fast_floor_f32(wy * self.inv_cell_m);
-                if cx0 >= min_cx && cx0 <= max_cx && cy0 >= min_cy && cy0 <= max_cy {
-                    let idx = (cy0 * *nx + cx0) as usize;
-                    let start = offsets[idx] as usize;
-                    let end = offsets[idx + 1] as usize;
-                    if start < end {
-                        eval_cell_slots(
-                            &self.slots[start..end],
-                            wx,
-                            wy,
-                            obs_caliper,
-                            has_obs_caliper,
-                            mp,
-                            &mut best_nll,
-                            &mut best_pos_d2_cap,
-                            &mut best_row,
-                            &mut best_d2,
-                        );
-                    }
-                }
-
-                // 2. Visit remaining cells only if their closest AABB boundary is within `best_pos_d2_cap`.
-                let cell_m = self.cell_m;
-                for cy in min_cy..=max_cy {
-                    let dy_e = if cy < cy0 {
-                        wx_edge_hi(wy, cy, cell_m)
-                    } else if cy > cy0 {
-                        wx_edge_lo(wy, cy, cell_m)
-                    } else {
-                        0.0
-                    };
-                    let dy_e2 = dy_e * dy_e;
-                    if dy_e2 > best_pos_d2_cap {
-                        continue;
-                    }
-                    let row_base = cy * *nx;
-                    for cx in min_cx..=max_cx {
-                        if cx == cx0 && cy == cy0 {
-                            continue;
-                        }
-                        let dx_e = if cx < cx0 {
-                            wx_edge_hi(wx, cx, cell_m)
-                        } else if cx > cx0 {
-                            wx_edge_lo(wx, cx, cell_m)
-                        } else {
-                            0.0
-                        };
-                        if dx_e * dx_e + dy_e2 > best_pos_d2_cap {
-                            continue;
-                        }
-                        let idx = (row_base + cx) as usize;
+            GridStorage::DilatedDense { nx, ny, offsets } => {
+                if wx >= 0.0 && wy >= 0.0 {
+                    let cx = (wx * self.inv_cell_m) as u32;
+                    let cy = (wy * self.inv_cell_m) as u32;
+                    if cx < *nx && cy < *ny {
+                        let idx = (cy as usize) * (*nx as usize) + (cx as usize);
                         let start = offsets[idx] as usize;
                         let end = offsets[idx + 1] as usize;
                         if start < end {
-                            eval_cell_slots(
-                                &self.slots[start..end],
-                                wx,
-                                wy,
-                                obs_caliper,
-                                has_obs_caliper,
-                                mp,
-                                &mut best_nll,
-                                &mut best_pos_d2_cap,
-                                &mut best_row,
-                                &mut best_d2,
-                            );
+                            let slice = &self.slots[start..end];
+                            if has_obs_caliper {
+                                eval_cell_caliper(slice, wx, wy, obs_caliper, mp, &mut best);
+                            } else {
+                                eval_cell_pos_only(slice, wx, wy, mp, &mut best);
+                            }
                         }
                     }
                 }
@@ -461,18 +534,12 @@ impl SpatialGrid {
                                 break;
                             }
                             if b.key == key {
-                                eval_cell_slots(
-                                    &self.slots[b.start as usize..b.end as usize],
-                                    wx,
-                                    wy,
-                                    obs_caliper,
-                                    has_obs_caliper,
-                                    mp,
-                                    &mut best_nll,
-                                    &mut best_pos_d2_cap,
-                                    &mut best_row,
-                                    &mut best_d2,
-                                );
+                                let slice = &self.slots[b.start as usize..b.end as usize];
+                                if has_obs_caliper {
+                                    eval_cell_caliper(slice, wx, wy, obs_caliper, mp, &mut best);
+                                } else {
+                                    eval_cell_pos_only(slice, wx, wy, mp, &mut best);
+                                }
                                 break;
                             }
                             pos = (pos + 1) & *mask;
@@ -482,27 +549,7 @@ impl SpatialGrid {
             }
         }
 
-        (best_nll, best_row, best_d2)
-    }
-}
-
-#[inline(always)]
-fn wx_edge_hi(v: f32, c: i32, cell_m: f32) -> f32 {
-    let d = v - ((c + 1) as f32) * cell_m;
-    if d > 0.0 {
-        d
-    } else {
-        0.0
-    }
-}
-
-#[inline(always)]
-fn wx_edge_lo(v: f32, c: i32, cell_m: f32) -> f32 {
-    let d = (c as f32) * cell_m - v;
-    if d > 0.0 {
-        d
-    } else {
-        0.0
+        best
     }
 }
 
@@ -639,8 +686,7 @@ impl SeeTreeFilter {
         }
         validate_init_inputs(slots, init_pose, init_std, cfg)?;
 
-        let effective_cell_m = cfg.grid_cell_m.max(cfg.max_obs_dist_m);
-        let grid = SpatialGrid::build(slots, effective_cell_m);
+        let grid = SpatialGrid::build(slots, &cfg);
         let match_params = MatchParams::from_cfg(&cfg);
         let ox = grid.origin_x;
         let oy = grid.origin_y;
@@ -685,6 +731,13 @@ impl SeeTreeFilter {
             sin_f32.push(s as f32);
         }
 
+        let zero_p = Particle {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+            weight: inv_n,
+        };
+
         Ok(Self {
             cfg,
             match_params,
@@ -704,16 +757,16 @@ impl SeeTreeFilter {
             rng,
             in_headland: false,
             matched_row_id: None,
-            scratch_particles: Vec::with_capacity(num_particles),
-            scratch_xs: Vec::with_capacity(num_particles),
-            scratch_ys: Vec::with_capacity(num_particles),
-            scratch_thetas: Vec::with_capacity(num_particles),
-            scratch_cos_t: Vec::with_capacity(num_particles),
-            scratch_sin_t: Vec::with_capacity(num_particles),
-            scratch_px_rel: Vec::with_capacity(num_particles),
-            scratch_py_rel: Vec::with_capacity(num_particles),
-            scratch_cos_f32: Vec::with_capacity(num_particles),
-            scratch_sin_f32: Vec::with_capacity(num_particles),
+            scratch_particles: vec![zero_p; num_particles],
+            scratch_xs: vec![0.0; num_particles],
+            scratch_ys: vec![0.0; num_particles],
+            scratch_thetas: vec![0.0; num_particles],
+            scratch_cos_t: vec![0.0; num_particles],
+            scratch_sin_t: vec![0.0; num_particles],
+            scratch_px_rel: vec![0.0; num_particles],
+            scratch_py_rel: vec![0.0; num_particles],
+            scratch_cos_f32: vec![0.0; num_particles],
+            scratch_sin_f32: vec![0.0; num_particles],
             step_ll: vec![0.0; num_particles],
             trial_w: vec![0.0; num_particles],
             particle_row: vec![NO_ROW; num_particles],
@@ -727,8 +780,8 @@ impl SeeTreeFilter {
     /// Propagates all particles forward using an incremental odometry step.
     ///
     /// Uses midpoint heading integration (accurate through curved headland U-turns),
-    /// 8-wide SIMD-friendly SoA chunks, and 128-layer Ziggurat Gaussian noise.
-    /// Non-finite odometry inputs are ignored cleanly without corrupting particle state.
+    /// 8-wide SIMD-friendly SoA chunks, 1-trig half-step angle addition, and 128-layer
+    /// Ziggurat Gaussian noise. Non-finite odometry inputs are ignored cleanly.
     pub fn predict(&mut self, odom: OdomStep) {
         if !odom.ds_m.is_finite() || !odom.dtheta_rad.is_finite() || !odom.dlat_m.is_finite() {
             return;
@@ -760,7 +813,8 @@ impl SeeTreeFilter {
         let oy = self.grid.origin_y;
         let n = self.xs.len();
 
-        // 8-wide chunked SoA loop for clean auto-vectorization of trig & motion integration.
+        // 8-wide chunked SoA loop: computes trig ONCE per particle (at theta_mid) and derives
+        // `(sin_new, cos_new)` via cheap small-angle half-step addition.
         let chunks = n / 8;
         for blk in 0..chunks {
             let base = blk * 8;
@@ -773,25 +827,21 @@ impl SeeTreeFilter {
                 dth[k] = odom.dtheta_rad + self.rng.next_normal() * sig_theta;
             }
 
-            let mut th_mid = [0.0_f64; 8];
-            let mut th_new = [0.0_f64; 8];
-            for k in 0..8 {
-                let th = self.thetas[base + k];
-                th_mid[k] = th + 0.5 * dth[k];
-                th_new[k] = wrap_angle(th + dth[k]);
-            }
-
             let mut sm = [0.0_f64; 8];
             let mut cm = [0.0_f64; 8];
             let mut sn = [0.0_f64; 8];
             let mut cn = [0.0_f64; 8];
+            let mut th_new = [0.0_f64; 8];
             for k in 0..8 {
-                let (s0, c0) = fast_sincos_f64(th_mid[k]);
+                let th = self.thetas[base + k];
+                let half_dt = 0.5 * dth[k];
+                let (s0, c0) = fast_sincos_f64(th + half_dt);
+                let (sh, ch) = fast_sincos_small_f64(half_dt);
                 sm[k] = s0;
                 cm[k] = c0;
-                let (s1, c1) = fast_sincos_f64(th_new[k]);
-                sn[k] = s1;
-                cn[k] = c1;
+                sn[k] = s0 * ch + c0 * sh;
+                cn[k] = c0 * ch - s0 * sh;
+                th_new[k] = wrap_angle(th + dth[k]);
             }
 
             for k in 0..8 {
@@ -819,9 +869,12 @@ impl SeeTreeFilter {
             let dlat = odom.dlat_m + self.rng.next_normal() * sig_lat;
             let dth = odom.dtheta_rad + self.rng.next_normal() * sig_theta;
             let th = self.thetas[idx];
-            let (sm, cm) = fast_sincos_f64(th + 0.5 * dth);
+            let half_dt = 0.5 * dth;
+            let (sm, cm) = fast_sincos_f64(th + half_dt);
+            let (sh, ch) = fast_sincos_small_f64(half_dt);
+            let sn = sm * ch + cm * sh;
+            let cn = cm * ch - sm * sh;
             let t = wrap_angle(th + dth);
-            let (sn, cn) = fast_sincos_f64(t);
             let x = self.xs[idx] + cm * ds - sm * dlat;
             let y = self.ys[idx] + sm * ds + cm * dlat;
 
@@ -879,7 +932,7 @@ impl SeeTreeFilter {
         let mut min_ll = f64::INFINITY;
         let mut max_ll = f64::NEG_INFINITY;
 
-        // Evaluate all particles using contiguous L1-resident `f32` SoA arrays (zero trig calls).
+        // Evaluate all particles using contiguous L1-resident `f32` SoA arrays + 1-cell dilated grid.
         for i in 0..n {
             let px = self.px_rel[i];
             let py = self.py_rel[i];
@@ -887,9 +940,17 @@ impl SeeTreeFilter {
             let s = self.sin_f32[i];
 
             let mut ll = 0.0_f32;
-            let mut local_rows: [(u32, u16, f32); 4] = [(0, 0, 0.0); 4];
-            let mut local_row_len = 0usize;
             let mut total_matches: u16 = 0;
+
+            // Register-resident 2-row fast tracker (covers >99% of orchard frames without array loop).
+            let mut r0 = NO_ROW;
+            let mut c0: u16 = 0;
+            let mut d0 = 0.0_f32;
+            let mut r1 = NO_ROW;
+            let mut c1: u16 = 0;
+            let mut d1 = 0.0_f32;
+            let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
+            let mut extra_len = 0usize;
 
             for obs in obs_slice {
                 let wx = px + c * obs.x_m - s * obs.y_m;
@@ -902,32 +963,59 @@ impl SeeTreeFilter {
 
                 if matched_row != NO_ROW {
                     total_matches = total_matches.saturating_add(1);
-                    let mut found = false;
-                    for entry in &mut local_rows[..local_row_len] {
-                        if entry.0 == matched_row {
-                            entry.1 = entry.1.saturating_add(1);
-                            entry.2 += d2;
-                            found = true;
-                            break;
+                    if r0 == matched_row {
+                        c0 = c0.saturating_add(1);
+                        d0 += d2;
+                    } else if r0 == NO_ROW {
+                        r0 = matched_row;
+                        c0 = 1;
+                        d0 = d2;
+                    } else if r1 == matched_row {
+                        c1 = c1.saturating_add(1);
+                        d1 += d2;
+                    } else if r1 == NO_ROW {
+                        r1 = matched_row;
+                        c1 = 1;
+                        d1 = d2;
+                    } else {
+                        let mut found = false;
+                        for entry in &mut extra_rows[..extra_len] {
+                            if entry.0 == matched_row {
+                                entry.1 = entry.1.saturating_add(1);
+                                entry.2 += d2;
+                                found = true;
+                                break;
+                            }
                         }
-                    }
-                    if !found && local_row_len < local_rows.len() {
-                        local_rows[local_row_len] = (matched_row, 1, d2);
-                        local_row_len += 1;
+                        if !found && extra_len < extra_rows.len() {
+                            extra_rows[extra_len] = (matched_row, 1, d2);
+                            extra_len += 1;
+                        }
                     }
                 }
             }
 
-            let mut dom_row = NO_ROW;
-            let mut dom_count: u16 = 0;
-            let mut dom_d2 = f32::INFINITY;
-            for &(rid, cnt, d2_sum) in &local_rows[..local_row_len] {
-                if cnt > dom_count
-                    || (cnt == dom_count && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
-                {
-                    dom_row = rid;
-                    dom_count = cnt;
-                    dom_d2 = d2_sum;
+            let mut dom_row = r0;
+            let mut dom_count = c0;
+            let mut dom_d2 = d0;
+            if r1 != NO_ROW
+                && (c1 > dom_count
+                    || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
+            {
+                dom_row = r1;
+                dom_count = c1;
+                dom_d2 = d1;
+            }
+            if extra_len > 0 {
+                for &(rid, cnt, d2_sum) in &extra_rows[..extra_len] {
+                    if cnt > dom_count
+                        || (cnt == dom_count
+                            && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
+                    {
+                        dom_row = rid;
+                        dom_count = cnt;
+                        dom_d2 = d2_sum;
+                    }
                 }
             }
 
@@ -949,8 +1037,7 @@ impl SeeTreeFilter {
             }
         }
 
-        // Compute posterior weights with adaptive tempering floor using direct `log_w`
-        // (eliminating all 512/4096 per-step `libm::log` calls).
+        // Compute posterior weights with adaptive tempering floor using direct `log_w`.
         let n_f = n as f64;
         let min_step_n_eff = (0.08 * n_f).max(2.0).min(0.5 * n_f);
         let mut chosen_alpha = 1.0_f64;
@@ -961,30 +1048,45 @@ impl SeeTreeFilter {
             let mut lo = 0.05;
             let mut hi = 1.0;
             let mut best_alpha = lo;
-            for _ in 0..8 {
+            let mut best_res: Option<(f64, f64, f64)> = None;
+            let target_hi = 1.25 * min_step_n_eff;
+
+            for _ in 0..6 {
                 let mid = 0.5 * (lo + hi);
-                let (eff, _, _) =
+                let res =
                     evaluate_tempered_weights(&self.log_w, &self.step_ll, mid, &mut self.trial_w);
-                if eff >= min_step_n_eff {
+                if res.0 >= min_step_n_eff {
                     best_alpha = mid;
+                    best_res = Some(res);
+                    if res.0 <= target_hi {
+                        break;
+                    }
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
             chosen_alpha = best_alpha;
-            let res =
-                evaluate_tempered_weights(&self.log_w, &self.step_ll, best_alpha, &mut self.trial_w);
+            let res = if let Some(r) = best_res {
+                if (best_alpha - 0.5 * (lo + hi)).abs() > 1e-12 {
+                    evaluate_tempered_weights(
+                        &self.log_w,
+                        &self.step_ll,
+                        best_alpha,
+                        &mut self.trial_w,
+                    )
+                } else {
+                    r
+                }
+            } else {
+                evaluate_tempered_weights(&self.log_w, &self.step_ll, best_alpha, &mut self.trial_w)
+            };
             n_eff = res.0;
             max_lw = res.1;
             sum_w = res.2;
         }
 
-        // Commit normalized weights to SoA and public `particles` slice.
         self.weights.copy_from_slice(&self.trial_w);
-        for i in 0..n {
-            self.particles[i].weight = self.weights[i];
-        }
 
         // Infer matched_row_id and headland re-lock from weighted trunk matches.
         self.update_row_lock();
@@ -1005,15 +1107,19 @@ impl SeeTreeFilter {
         // Low-variance systematic resampling when N_eff drops below resample_ratio * N_p.
         if n > 1 && n_eff < self.cfg.resample_ratio * n_f {
             self.systematic_resample();
-        } else if sum_w > 0.0 && sum_w.is_finite() {
-            // Update `log_w` in place using 1 `libm::log` call total.
-            let log_norm = max_lw + libm::log(sum_w);
-            for i in 0..n {
-                let lw = self.log_w[i] + chosen_alpha * self.step_ll[i] - log_norm;
-                self.log_w[i] = if lw > -700.0 { lw } else { -700.0 };
-            }
         } else {
-            self.log_w.fill(-libm::log(n_f));
+            for i in 0..n {
+                self.particles[i].weight = self.weights[i];
+            }
+            if sum_w > 0.0 && sum_w.is_finite() {
+                let log_norm = max_lw + libm::log(sum_w);
+                for i in 0..n {
+                    let lw = self.log_w[i] + chosen_alpha * self.step_ll[i] - log_norm;
+                    self.log_w[i] = if lw > -700.0 { lw } else { -700.0 };
+                }
+            } else {
+                self.log_w.fill(-libm::log(n_f));
+            }
         }
 
         estimate
@@ -1127,17 +1233,6 @@ impl SeeTreeFilter {
         let mut cdf = self.weights[0];
         let mut idx = 0usize;
 
-        self.scratch_particles.clear();
-        self.scratch_xs.clear();
-        self.scratch_ys.clear();
-        self.scratch_thetas.clear();
-        self.scratch_cos_t.clear();
-        self.scratch_sin_t.clear();
-        self.scratch_px_rel.clear();
-        self.scratch_py_rel.clear();
-        self.scratch_cos_f32.clear();
-        self.scratch_sin_f32.clear();
-
         for m in 0..n {
             let u = u0 + (m as f64) * inv_n;
             while u > cdf && idx + 1 < n {
@@ -1147,21 +1242,21 @@ impl SeeTreeFilter {
             let x = self.xs[idx];
             let y = self.ys[idx];
             let t = self.thetas[idx];
-            self.scratch_xs.push(x);
-            self.scratch_ys.push(y);
-            self.scratch_thetas.push(t);
-            self.scratch_cos_t.push(self.cos_t[idx]);
-            self.scratch_sin_t.push(self.sin_t[idx]);
-            self.scratch_px_rel.push(self.px_rel[idx]);
-            self.scratch_py_rel.push(self.py_rel[idx]);
-            self.scratch_cos_f32.push(self.cos_f32[idx]);
-            self.scratch_sin_f32.push(self.sin_f32[idx]);
-            self.scratch_particles.push(Particle {
+            self.scratch_xs[m] = x;
+            self.scratch_ys[m] = y;
+            self.scratch_thetas[m] = t;
+            self.scratch_cos_t[m] = self.cos_t[idx];
+            self.scratch_sin_t[m] = self.sin_t[idx];
+            self.scratch_px_rel[m] = self.px_rel[idx];
+            self.scratch_py_rel[m] = self.py_rel[idx];
+            self.scratch_cos_f32[m] = self.cos_f32[idx];
+            self.scratch_sin_f32[m] = self.sin_f32[idx];
+            self.scratch_particles[m] = Particle {
                 x_m: x,
                 y_m: y,
                 theta_rad: t,
                 weight: inv_n,
-            });
+            };
         }
 
         core::mem::swap(&mut self.particles, &mut self.scratch_particles);
