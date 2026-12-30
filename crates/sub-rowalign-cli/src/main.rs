@@ -1,0 +1,564 @@
+//! `sub-rowalign` CLI: simulate, align, localize, verify, bench.
+
+mod bench;
+mod sim;
+mod verify;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process;
+
+use serde::{Deserialize, Serialize};
+use sub_rowalign_core::{
+    align_row, AlignConfig, Assignment, PlantingSlot, Pose2D, PoseEstimate, PoseStd,
+    SeeTreeConfig, SeeTreeFilter, TrunkDetection,
+};
+
+use crate::sim::{generate_dataset, LocalizeSequence, LocalizeStep, SimParams};
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let Some(cmd) = args.next() else {
+        print_usage();
+        process::exit(2);
+    };
+    let rest: Vec<String> = args.collect();
+    let result = match cmd.as_str() {
+        "simulate" => cmd_simulate(&rest),
+        "align" => cmd_align(&rest),
+        "localize" => cmd_localize(&rest),
+        "verify" => cmd_verify(&rest),
+        "bench" => cmd_bench(&rest),
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        "-V" | "--version" => {
+            println!("sub-rowalign {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand '{other}'")),
+    };
+    if let Err(err) = result {
+        let _ = writeln!(io::stderr(), "sub-rowalign: {err}");
+        process::exit(1);
+    }
+}
+
+fn print_usage() {
+    println!(
+        "sub-rowalign {} — orchard and row-crop trunk registration CLI
+
+USAGE:
+  sub-rowalign simulate [--out PATH] [--rows N] [--slots-per-row N] [--spacing M]
+                        [--row-spacing M] [--missing-rate F] [--spurious-rate F]
+                        [--gnss-bias M] [--jitter M] [--heading-skew DEG]
+                        [--replants N] [--replant-drop F] [--seed N]
+  sub-rowalign align --input PATH [--out PATH] [--row ID] [--spacing M]
+  sub-rowalign localize --input PATH [--out PATH] [--particles N] [--seed N]
+  sub-rowalign verify [--json]
+  sub-rowalign bench [--rounds N] [--check-gates] [--json]",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn write_json<T: Serialize>(path: Option<&str>, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| format!("JSON encode error: {e}"))?;
+    if let Some(p) = path {
+        fs::write(p, format!("{json}\n")).map_err(|e| format!("write {p}: {e}"))?;
+    } else {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_f64(val: &str, flag: &str) -> Result<f64, String> {
+    val.parse::<f64>()
+        .map_err(|_| format!("invalid float for {flag}: {val}"))
+}
+
+fn parse_f32(val: &str, flag: &str) -> Result<f32, String> {
+    val.parse::<f32>()
+        .map_err(|_| format!("invalid float for {flag}: {val}"))
+}
+
+fn parse_u32(val: &str, flag: &str) -> Result<u32, String> {
+    val.parse::<u32>()
+        .map_err(|_| format!("invalid u32 for {flag}: {val}"))
+}
+
+fn parse_u64(val: &str, flag: &str) -> Result<u64, String> {
+    val.parse::<u64>()
+        .map_err(|_| format!("invalid u64 for {flag}: {val}"))
+}
+
+fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
+    val.parse::<usize>()
+        .map_err(|_| format!("invalid usize for {flag}: {val}"))
+}
+
+fn cmd_simulate(args: &[String]) -> Result<(), String> {
+    let mut params = SimParams::default();
+    let mut out_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--rows" => params.rows = parse_u32(next_arg(args, &mut i, "--rows")?, "--rows")?,
+            "--slots-per-row" => {
+                params.slots_per_row =
+                    parse_u32(next_arg(args, &mut i, "--slots-per-row")?, "--slots-per-row")?;
+            }
+            "--spacing" => {
+                params.spacing_m = parse_f64(next_arg(args, &mut i, "--spacing")?, "--spacing")?;
+            }
+            "--row-spacing" => {
+                params.row_spacing_m =
+                    parse_f64(next_arg(args, &mut i, "--row-spacing")?, "--row-spacing")?;
+            }
+            "--missing-rate" => {
+                params.missing_rate =
+                    parse_f64(next_arg(args, &mut i, "--missing-rate")?, "--missing-rate")?;
+            }
+            "--spurious-rate" => {
+                params.spurious_rate =
+                    parse_f64(next_arg(args, &mut i, "--spurious-rate")?, "--spurious-rate")?;
+            }
+            "--gnss-bias" => {
+                params.gnss_bias_m =
+                    parse_f64(next_arg(args, &mut i, "--gnss-bias")?, "--gnss-bias")?;
+            }
+            "--jitter" => {
+                params.jitter_m = parse_f64(next_arg(args, &mut i, "--jitter")?, "--jitter")?;
+            }
+            "--heading-skew" => {
+                params.heading_skew_deg =
+                    parse_f64(next_arg(args, &mut i, "--heading-skew")?, "--heading-skew")?;
+            }
+            "--replants" => {
+                params.replant_count =
+                    parse_usize(next_arg(args, &mut i, "--replants")?, "--replants")?;
+            }
+            "--replant-drop" => {
+                params.replant_drop_ratio =
+                    parse_f32(next_arg(args, &mut i, "--replant-drop")?, "--replant-drop")?;
+            }
+            "--seed" => params.seed = parse_u64(next_arg(args, &mut i, "--seed")?, "--seed")?,
+            "--no-three-gaps" => params.force_three_tree_gaps = false,
+            other => return Err(format!("unknown simulate argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    if params.rows == 0 || params.slots_per_row < 2 {
+        return Err("simulate requires --rows >= 1 and --slots-per-row >= 2".into());
+    }
+    let dataset = generate_dataset(&params);
+    write_json(out_path.as_deref(), &dataset)
+}
+
+#[derive(Debug, Deserialize)]
+struct AlignInput {
+    slots: Vec<PlantingSlot>,
+    detections: Vec<TrunkDetection>,
+    #[serde(default)]
+    config: Option<AlignConfig>,
+}
+
+#[derive(Debug, Serialize)]
+struct PerRowAlignSummary {
+    row_id: u32,
+    assignments_count: usize,
+    missing_count: usize,
+    unmatched_count: usize,
+    row_shift_m: f32,
+    row_heading_residual_rad: f32,
+    inlier_ratio: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct AlignOutput {
+    assignments: Vec<Assignment>,
+    missing_slot_ids: Vec<u64>,
+    unmatched_detection_ids: Vec<u64>,
+    row_shift_m: f32,
+    row_heading_residual_rad: f32,
+    inlier_ratio: f32,
+    rows: Vec<PerRowAlignSummary>,
+}
+
+fn cmd_align(args: &[String]) -> Result<(), String> {
+    let mut input_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut filter_row: Option<u32> = None;
+    let mut spacing_override: Option<f64> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--out" | "-o" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--row" => filter_row = Some(parse_u32(next_arg(args, &mut i, "--row")?, "--row")?),
+            "--spacing" => {
+                spacing_override = Some(parse_f64(next_arg(args, &mut i, "--spacing")?, "--spacing")?);
+            }
+            pos if !pos.starts_with('-') && input_path.is_none() => {
+                input_path = Some(pos.to_string());
+            }
+            other => return Err(format!("unknown align argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let in_path = input_path.ok_or_else(|| "align requires --input <path>".to_string())?;
+    let raw = fs::read_to_string(&in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let input: AlignInput =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {in_path}: {e}"))?;
+
+    let mut cfg = input.config.unwrap_or_default();
+    if let Some(sp) = spacing_override {
+        cfg.nominal_spacing_m = sp;
+    }
+
+    // Group slots by row_id.
+    let mut by_row: BTreeMap<u32, Vec<PlantingSlot>> = BTreeMap::new();
+    for slot in input.slots {
+        if let Some(target) = filter_row {
+            if slot.row_id != target {
+                continue;
+            }
+        }
+        by_row.entry(slot.row_id).or_default().push(slot);
+    }
+    if by_row.is_empty() {
+        return Err("no matching planting slots found in input".into());
+    }
+
+    // Partition detections to nearest row if multiple rows exist.
+    let row_list: Vec<(u32, Vec<PlantingSlot>)> = by_row.into_iter().collect();
+    let mut dets_per_row: Vec<Vec<TrunkDetection>> = vec![Vec::new(); row_list.len()];
+    if row_list.len() == 1 {
+        dets_per_row[0] = input.detections;
+    } else {
+        for det in input.detections {
+            let mut best_idx = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for (r_idx, (_, r_slots)) in row_list.iter().enumerate() {
+                // Distance to closest slot in this row (fast approximate row partition).
+                for s in r_slots {
+                    let dx = det.x_m - s.x_m;
+                    let dy = det.y_m - s.y_m;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = r_idx;
+                    }
+                }
+            }
+            dets_per_row[best_idx].push(det);
+        }
+    }
+
+    let mut all_assignments = Vec::new();
+    let mut all_missing = Vec::new();
+    let mut all_unmatched = Vec::new();
+    let mut row_summaries = Vec::with_capacity(row_list.len());
+
+    for ((row_id, mut r_slots), r_dets) in row_list.into_iter().zip(dets_per_row) {
+        r_slots.sort_by_key(|s| s.slot_index);
+        let res = align_row(&r_slots, &r_dets, &cfg)
+            .map_err(|e| format!("align_row failed for row {row_id}: {e}"))?;
+        row_summaries.push(PerRowAlignSummary {
+            row_id,
+            assignments_count: res.assignments.len(),
+            missing_count: res.missing_slot_ids.len(),
+            unmatched_count: res.unmatched_detection_ids.len(),
+            row_shift_m: res.row_shift_m,
+            row_heading_residual_rad: res.row_heading_residual_rad,
+            inlier_ratio: res.inlier_ratio,
+        });
+        all_assignments.extend(res.assignments);
+        all_missing.extend(res.missing_slot_ids);
+        all_unmatched.extend(res.unmatched_detection_ids);
+    }
+
+    let n_rows = row_summaries.len() as f32;
+    let mean_shift = row_summaries.iter().map(|r| r.row_shift_m).sum::<f32>() / n_rows;
+    let mean_heading = row_summaries
+        .iter()
+        .map(|r| r.row_heading_residual_rad)
+        .sum::<f32>()
+        / n_rows;
+    let mean_inlier = row_summaries.iter().map(|r| r.inlier_ratio).sum::<f32>() / n_rows;
+
+    let output = AlignOutput {
+        assignments: all_assignments,
+        missing_slot_ids: all_missing,
+        unmatched_detection_ids: all_unmatched,
+        row_shift_m: mean_shift,
+        row_heading_residual_rad: mean_heading,
+        inlier_ratio: mean_inlier,
+        rows: row_summaries,
+    };
+    write_json(out_path.as_deref(), &output)
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalizeInput {
+    slots: Vec<PlantingSlot>,
+    #[serde(default)]
+    localize: Option<LocalizeSequence>,
+    #[serde(default)]
+    init_pose: Option<Pose2D>,
+    #[serde(default)]
+    init_std: Option<PoseStd>,
+    #[serde(default)]
+    num_particles: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    config: Option<SeeTreeConfig>,
+    #[serde(default)]
+    steps: Option<Vec<LocalizeStep>>,
+}
+
+#[derive(Debug, Serialize)]
+struct TrajectoryPoint {
+    step: usize,
+    estimate: PoseEstimate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    true_pose: Option<Pose2D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_error_m: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct LocalizeSummary {
+    num_steps: usize,
+    headland_steps: usize,
+    final_pose: Pose2D,
+    final_matched_row_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_position_error_m: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct LocalizeOutput {
+    summary: LocalizeSummary,
+    trajectory: Vec<TrajectoryPoint>,
+}
+
+fn cmd_localize(args: &[String]) -> Result<(), String> {
+    let mut input_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut particles_override: Option<usize> = None;
+    let mut seed_override: Option<u64> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--out" | "-o" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--particles" => {
+                particles_override = Some(parse_usize(
+                    next_arg(args, &mut i, "--particles")?,
+                    "--particles",
+                )?);
+            }
+            "--seed" => {
+                seed_override = Some(parse_u64(next_arg(args, &mut i, "--seed")?, "--seed")?);
+            }
+            pos if !pos.starts_with('-') && input_path.is_none() => {
+                input_path = Some(pos.to_string());
+            }
+            other => return Err(format!("unknown localize argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let in_path = input_path.ok_or_else(|| "localize requires --input <path>".to_string())?;
+    let raw = fs::read_to_string(&in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let input: LocalizeInput =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {in_path}: {e}"))?;
+
+    let seq = if let Some(loc) = input.localize {
+        loc
+    } else {
+        LocalizeSequence {
+            init_pose: input
+                .init_pose
+                .ok_or_else(|| "localize input missing init_pose".to_string())?,
+            init_std: input.init_std.unwrap_or_default(),
+            num_particles: input.num_particles.unwrap_or(512),
+            seed: input.seed.unwrap_or(42),
+            config: input.config,
+            steps: input
+                .steps
+                .ok_or_else(|| "localize input missing steps".to_string())?,
+        }
+    };
+
+    let num_particles = particles_override.unwrap_or(seq.num_particles);
+    let seed = seed_override.unwrap_or(seq.seed);
+    let cfg = seq.config.unwrap_or_default();
+
+    let mut pf = SeeTreeFilter::with_config(
+        &input.slots,
+        seq.init_pose,
+        seq.init_std,
+        num_particles,
+        seed,
+        cfg,
+    )
+    .map_err(|e| format!("SeeTreeFilter init failed: {e}"))?;
+
+    let mut trajectory = Vec::with_capacity(seq.steps.len());
+    let mut headland_steps = 0usize;
+    let mut err_sum = 0.0f64;
+    let mut err_count = 0usize;
+
+    for (idx, step) in seq.steps.iter().enumerate() {
+        if step.odom.in_headland {
+            headland_steps += 1;
+        }
+        pf.predict(step.odom);
+        let estimate = pf.update(&step.observations);
+        let position_error_m = step.true_pose.map(|tp| {
+            let err = ((estimate.pose.x_m - tp.x_m).powi(2)
+                + (estimate.pose.y_m - tp.y_m).powi(2))
+            .sqrt();
+            err_sum += err;
+            err_count += 1;
+            err
+        });
+        trajectory.push(TrajectoryPoint {
+            step: idx,
+            estimate,
+            true_pose: step.true_pose,
+            position_error_m,
+        });
+    }
+
+    let final_est = pf.estimate();
+    let output = LocalizeOutput {
+        summary: LocalizeSummary {
+            num_steps: trajectory.len(),
+            headland_steps,
+            final_pose: final_est.pose,
+            final_matched_row_id: final_est.matched_row_id,
+            mean_position_error_m: if err_count > 0 {
+                Some(err_sum / (err_count as f64))
+            } else {
+                None
+            },
+        },
+        trajectory,
+    };
+    write_json(out_path.as_deref(), &output)
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other => return Err(format!("unknown verify argument '{other}'")),
+        }
+    }
+
+    let report = verify::run_verify()?;
+    if as_json {
+        write_json(None, &report)?;
+    } else {
+        println!(
+            "orientation_and_determinism: {}",
+            if report.orientation_and_determinism_ok {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        println!(
+            "gap_stress_0.9m: precision={:.2}% recall={:.2}% cascade_shifts={} [{}]",
+            report.gap_stress_precision * 100.0,
+            report.gap_stress_recall * 100.0,
+            report.gap_stress_cascade_shifts,
+            if report.gap_stress_ok { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "replant_detection: {}/{} [{}]",
+            report.replant_detected,
+            report.replant_expected,
+            if report.replant_ok { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "seetree_convergence: {}/{} ({:.1}%) uturn_retention={}/{} ({:.1}%) [{}]",
+            report.seetree_converged,
+            report.seetree_trials,
+            report.seetree_convergence_rate * 100.0,
+            report.seetree_uturn_retained,
+            report.seetree_uturn_trials,
+            report.seetree_uturn_retention_rate * 100.0,
+            if report.seetree_ok { "PASS" } else { "FAIL" }
+        );
+    }
+
+    if !report.all_passed {
+        return Err("one or more verification gates failed".into());
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut rounds = 5usize;
+    let mut check_gates = false;
+    let mut as_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rounds" => rounds = parse_usize(next_arg(args, &mut i, "--rounds")?, "--rounds")?,
+            "--check-gates" => check_gates = true,
+            "--json" => as_json = true,
+            other => return Err(format!("unknown bench argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let report = bench::run_bench(rounds)?;
+    if as_json {
+        write_json(None, &report)?;
+    } else {
+        println!(
+            "batch_registration: slots={} rows={} median={:.2} ms (gate < {:.1} ms) [{}]",
+            report.batch_total_slots,
+            report.batch_rows,
+            report.batch_median_ms,
+            report.batch_gate_ms,
+            if report.batch_passed { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "seetree_filter: particles={} trunks={} steps={} mean={:.4} ms/step (gate < {:.1} ms/step) [{}]",
+            report.seetree_particles,
+            report.seetree_visible_trunks,
+            report.seetree_steps,
+            report.seetree_mean_step_ms,
+            report.seetree_gate_ms,
+            if report.seetree_passed { "PASS" } else { "FAIL" }
+        );
+    }
+
+    if check_gates && !report.all_passed {
+        return Err("benchmark exceeded CI latency gates".into());
+    }
+    Ok(())
+}

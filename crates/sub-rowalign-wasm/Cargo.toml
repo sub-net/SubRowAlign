@@ -1,0 +1,21 @@
+[package]
+name = "sub-rowalign-wasm"
+description = "WebAssembly (wasm-bindgen) bindings for SubRowAlign row registration and trunk localization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["registration", "row-alignment", "particle-filter", "wasm", "webassembly"]
+categories = ["algorithms", "wasm", "science::robotics"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sub-rowalign-core = { path = "../sub-rowalign-core" }
+wasm-bindgen = "0.2"

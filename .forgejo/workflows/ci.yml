@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subrowalign-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo check --locked (host, wasm32, bare-metal)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked -p sub-rowalign-core
+          cargo check --locked -p sub-rowalign-cli
+          cargo check --locked -p sub-rowalign-ffi
+          cargo check --locked -p sub-rowalign-wasm
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "${targets}" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
+            cargo check --locked -p sub-rowalign-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-rowalign-wasm --target wasm32-unknown-unknown
+          fi
+          if printf '%s\n' "${targets}" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
+            cargo check --locked -p sub-rowalign-core --target x86_64-unknown-none
+          fi
+      - name: cargo clippy --locked
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo test --locked --workspace
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --workspace --no-fail-fast
+      - name: CLI and C99 FFI smoke
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked -p sub-rowalign-cli --bin sub-rowalign
+          cargo build --locked -p sub-rowalign-ffi
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          work="${RUNNER_TEMP:-/tmp}/subrowalign-ci-smoke"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          cp "${target_dir}/debug/libsub_rowalign.so" "${work}/lib/libsub_rowalign.so.${ver}"
+          ln -s "libsub_rowalign.so.${ver}" "${work}/lib/libsub_rowalign.so.0"
+          ln -s "libsub_rowalign.so.0" "${work}/lib/libsub_rowalign.so"
+          "${target_dir}/debug/sub-rowalign" simulate --out "${work}/sample.json" --rows 2 --slots-per-row 60 --spacing 0.9 --seed 42
+          "${target_dir}/debug/sub-rowalign" align --input "${work}/sample.json" --out "${work}/aligned.json"
+          "${target_dir}/debug/sub-rowalign" localize --input "${work}/sample.json" --out "${work}/trajectory.json"
+          "${target_dir}/debug/sub-rowalign" verify
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-rowalign-ffi/include \
+            -L"${work}/lib" -Wl,-rpath,"${work}/lib" -lsub_rowalign -lm \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi"
+          rm -rf "${work}"
+      - name: Release benchmark gates and Debian packaging
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked --release -p sub-rowalign-cli --bin sub-rowalign
+          cargo build --locked --release -p sub-rowalign-ffi
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          "${target_dir}/release/sub-rowalign" bench --check-gates
+          dist="${RUNNER_TEMP:-/tmp}/subrowalign-ci-debs"
+          rm -rf "${dist}"
+          mkdir -p "${dist}"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          packaging/build-debs.sh \
+            --out-dir "${dist}" \
+            --bin-dir "${target_dir}/release" \
+            --version "${ver}" \
+            --arch "${arch}"
+          for f in \
+            "sub-rowalign_${ver}-1_${arch}.deb" \
+            "libsubrowalign0_${ver}-1_${arch}.deb" \
+            "libsubrowalign-dev_${ver}-1_${arch}.deb"; do
+            test -f "${dist}/${f}"
+            dpkg-deb -I "${dist}/${f}"
+            dpkg-deb -c "${dist}/${f}"
+          done
+          (cd "${dist}" && sha256sum -c SHA256SUMS)
+          rm -rf "${dist}"

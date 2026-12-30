@@ -1,0 +1,24 @@
+[package]
+name = "sub-rowalign-core"
+description = "SubRowAlign: no_std + alloc geometric registration engine for gap-tolerant planting-row slot alignment and trunk-width localization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["registration", "agriculture", "slam", "dtw", "no-std"]
+categories = ["algorithms", "science::robotics", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+libm = "0.2"
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }

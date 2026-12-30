@@ -1,0 +1,785 @@
+//! Integration and stress tests for `SeeTreeFilter` (`arxiv:2504.10764`).
+
+use core::f64::consts::{PI, TAU};
+use sub_rowalign_core::{
+    AlignError, LocalTrunkObs, OdomStep, PlantingSlot, Pose2D, PoseStd, SeeTreeConfig,
+    SeeTreeFilter, FLAG_EXPECTED_EMPTY,
+};
+
+struct TestRng {
+    state: u64,
+    spare: Option<f64>,
+}
+
+impl TestRng {
+    fn new(seed: u64) -> Self {
+        Self { state: seed, spare: None }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next_f64()
+    }
+
+    fn normal(&mut self) -> f64 {
+        if let Some(z) = self.spare.take() {
+            return z;
+        }
+        let u1 = self.next_f64().max(1e-15);
+        let u2 = self.next_f64();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let phi = TAU * u2;
+        self.spare = Some(r * phi.sin());
+        r * phi.cos()
+    }
+}
+
+fn wrap_angle(mut a: f64) -> f64 {
+    while a > PI {
+        a -= TAU;
+    }
+    while a <= -PI {
+        a += TAU;
+    }
+    a
+}
+
+/// Builds a synthetic multi-row orchard catalog in local right-handed ENU metres.
+///
+/// Each row runs along +East (`x`), separated by `row_spacing_m` along +North (`y`),
+/// with distinct trunk calipers (0.04 m..0.14 m) and slight natural planting jitter.
+fn build_synthetic_orchard(
+    num_rows: u32,
+    trees_per_row: u32,
+    tree_spacing_m: f64,
+    row_spacing_m: f64,
+    seed: u64,
+) -> Vec<PlantingSlot> {
+    let mut rng = TestRng::new(seed);
+    let mut slots = Vec::with_capacity((num_rows * trees_per_row) as usize);
+    let mut slot_id = 1u64;
+
+    for row_id in 0..num_rows {
+        let row_y = (row_id as f64) * row_spacing_m;
+        for idx in 0..trees_per_row {
+            let x_m = (idx as f64) * tree_spacing_m + rng.normal() * 0.03;
+            let y_m = row_y + rng.normal() * 0.025;
+            let prior_caliper_m = rng.uniform(0.04, 0.14) as f32;
+            slots.push(PlantingSlot {
+                slot_id,
+                row_id,
+                slot_index: idx,
+                x_m,
+                y_m,
+                prior_caliper_m,
+                flags: 0,
+            });
+            slot_id += 1;
+        }
+    }
+    slots
+}
+
+struct SensorSpec {
+    max_forward_m: f64,
+    max_lateral_m: f64,
+    pos_noise_m: f64,
+    caliper_noise_m: f64,
+    spurious_posts: usize,
+}
+
+/// Simulates robot-frame (`+x` forward, `+y` left) trunk detections visible inside a sensor window.
+fn observe_trunks(
+    slots: &[PlantingSlot],
+    true_pose: Pose2D,
+    sensor: SensorSpec,
+    rng: &mut TestRng,
+) -> Vec<LocalTrunkObs> {
+    let c = true_pose.theta_rad.cos();
+    let s = true_pose.theta_rad.sin();
+    let mut obs = Vec::new();
+
+    for slot in slots {
+        if slot.is_expected_empty() {
+            continue;
+        }
+        let dx = slot.x_m - true_pose.x_m;
+        let dy = slot.y_m - true_pose.y_m;
+        // World ENU -> robot frame (+x forward, +y left).
+        let lx = c * dx + s * dy;
+        let ly = -s * dx + c * dy;
+
+        if lx >= -0.5 && lx <= sensor.max_forward_m && ly.abs() <= sensor.max_lateral_m {
+            let cal =
+                (slot.prior_caliper_m as f64 + rng.normal() * sensor.caliper_noise_m).max(0.015);
+            obs.push(LocalTrunkObs {
+                x_m: lx + rng.normal() * sensor.pos_noise_m,
+                y_m: ly + rng.normal() * sensor.pos_noise_m,
+                caliper_m: cal as f32,
+                confidence: 0.95,
+            });
+        }
+    }
+
+    for _ in 0..sensor.spurious_posts {
+        obs.push(LocalTrunkObs {
+            x_m: rng.uniform(0.2, sensor.max_forward_m),
+            y_m: rng.uniform(-sensor.max_lateral_m, sensor.max_lateral_m),
+            caliper_m: rng.uniform(0.03, 0.08) as f32,
+            confidence: 0.7,
+        });
+    }
+
+    obs
+}
+
+fn step_true_pose(pose: Pose2D, ds_m: f64, dlat_m: f64, dtheta_rad: f64) -> Pose2D {
+    let theta_mid = pose.theta_rad + 0.5 * dtheta_rad;
+    let c = theta_mid.cos();
+    let s = theta_mid.sin();
+    Pose2D {
+        x_m: pose.x_m + c * ds_m - s * dlat_m,
+        y_m: pose.y_m + s * ds_m + c * dlat_m,
+        theta_rad: wrap_angle(pose.theta_rad + dtheta_rad),
+    }
+}
+
+#[test]
+fn seetree_100_trials_convergence_within_6m() {
+    let tree_spacing_m = 1.0;
+    let row_spacing_m = 3.2;
+    let slots = build_synthetic_orchard(5, 40, tree_spacing_m, row_spacing_m, 0xA11C_E5EE);
+
+    let total_trials = 100usize;
+    let mut converged = 0usize;
+    let mut rmse_sum = 0.0;
+
+    for trial in 0..total_trials {
+        let mut rng = TestRng::new(0x00C0_FFEE_0000 + trial as u64);
+
+        // True robot starts inside Row 2 alley (observing Row 2 trunks on its right/left).
+        let target_row_id = 2u32;
+        let row_y = (target_row_id as f64) * row_spacing_m;
+        let mut true_pose = Pose2D {
+            x_m: 10.0,
+            y_m: row_y + 1.1,
+            theta_rad: 0.0,
+        };
+
+        // Initial pose error across +/-2.0 m along-track, +/-0.5 m cross-track, +/-10 deg heading.
+        let err_x = rng.uniform(-2.0, 2.0);
+        let err_y = rng.uniform(-0.5, 0.5);
+        let err_theta = rng.uniform(-10.0_f64.to_radians(), 10.0_f64.to_radians());
+        let init_pose = Pose2D {
+            x_m: true_pose.x_m + err_x,
+            y_m: true_pose.y_m + err_y,
+            theta_rad: wrap_angle(true_pose.theta_rad + err_theta),
+        };
+        let init_std = PoseStd {
+            x_m: 1.25,
+            y_m: 0.35,
+            theta_rad: 0.12,
+        };
+
+        let mut filter = SeeTreeFilter::new(
+            &slots,
+            init_pose,
+            init_std,
+            512,
+            0x517E_0000 + trial as u64,
+        )
+        .expect("valid filter");
+
+        // Travel 6.0 m in 20 steps of 0.30 m.
+        let step_ds = 0.30;
+        let num_steps = 20usize;
+        let mut final_est = filter.estimate();
+
+        for _ in 0..num_steps {
+            true_pose = step_true_pose(true_pose, step_ds, 0.0, 0.0);
+            let odom = OdomStep {
+                ds_m: step_ds + rng.normal() * 0.015,
+                dtheta_rad: rng.normal() * 0.005,
+                dlat_m: rng.normal() * 0.008,
+                in_headland: false,
+            };
+            filter.predict(odom);
+
+            // Observe trunks along Row 2 (right side of robot, ~1.1 m away) within 5.5 m ahead.
+            let obs = observe_trunks(
+                &slots,
+                true_pose,
+                SensorSpec {
+                    max_forward_m: 5.5,
+                    max_lateral_m: 1.5,
+                    pos_noise_m: 0.03,
+                    caliper_noise_m: 0.008,
+                    spurious_posts: 0,
+                },
+                &mut rng,
+            );
+            final_est = filter.update(&obs);
+        }
+
+        let pos_err = ((final_est.pose.x_m - true_pose.x_m).powi(2)
+            + (final_est.pose.y_m - true_pose.y_m).powi(2))
+        .sqrt();
+        rmse_sum += pos_err;
+        if pos_err < 0.20 && final_est.matched_row_id == Some(target_row_id) {
+            converged += 1;
+        }
+    }
+
+    let rate = (converged as f64) / (total_trials as f64);
+    let mean_err = rmse_sum / (total_trials as f64);
+    eprintln!("SeeTree 100-trial convergence: {converged}/{total_trials} ({:.1}%), mean pos err = {mean_err:.4} m", rate * 100.0);
+    assert!(
+        converged >= 98,
+        "SeeTree convergence rate {converged}/{total_trials} ({:.1}%) is below 98% gate",
+        rate * 100.0
+    );
+}
+
+#[test]
+fn seetree_headland_uturn_row_retention() {
+    let tree_spacing_m = 1.0;
+    let row_spacing_m = 3.2;
+    let num_rows = 12u32;
+    let trees_per_row = 20u32;
+    let slots = build_synthetic_orchard(num_rows, trees_per_row, tree_spacing_m, row_spacing_m, 0xBEEF_1234);
+
+    let trials = 10usize;
+    let uturns_per_trial = 10usize;
+    let total_turns = trials * uturns_per_trial;
+    let mut retained_turns = 0usize;
+
+    for trial in 0..trials {
+        let mut rng = TestRng::new(0x7000_0000 + trial as u64);
+        // Start locked inside Row 0, heading +East (+x).
+        let mut true_pose = Pose2D {
+            x_m: 12.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        };
+        let mut filter = SeeTreeFilter::new(
+            &slots,
+            true_pose,
+            PoseStd {
+                x_m: 0.15,
+                y_m: 0.10,
+                theta_rad: 0.03,
+            },
+            512,
+            0x9000_0000 + trial as u64,
+        )
+        .expect("valid filter");
+
+        // Drive to end of Row 0 first.
+        for _ in 0..24 {
+            true_pose = step_true_pose(true_pose, 0.30, 0.0, 0.0);
+            filter.predict(OdomStep {
+                ds_m: 0.30 + rng.normal() * 0.01,
+                dtheta_rad: rng.normal() * 0.004,
+                dlat_m: rng.normal() * 0.005,
+                in_headland: false,
+            });
+            let obs = observe_trunks(
+                &slots,
+                true_pose,
+                SensorSpec {
+                    max_forward_m: 5.0,
+                    max_lateral_m: 1.4,
+                    pos_noise_m: 0.03,
+                    caliper_noise_m: 0.008,
+                    spurious_posts: 0,
+                },
+                &mut rng,
+            );
+            filter.update(&obs);
+        }
+
+        // Perform 10 consecutive headland U-turns: Row 0 -> Row 1 -> ... -> Row 10.
+        for turn_idx in 0..uturns_per_trial {
+            let next_row_id = (turn_idx + 1) as u32;
+            let turn_sign = if turn_idx % 2 == 0 { 1.0 } else { -1.0 };
+
+            // Exit slightly past the row end into the headland.
+            for _ in 0..4 {
+                true_pose = step_true_pose(true_pose, 0.35, 0.0, 0.0);
+                filter.predict(OdomStep {
+                    ds_m: 0.35 + rng.normal() * 0.015,
+                    dtheta_rad: rng.normal() * 0.005,
+                    dlat_m: rng.normal() * 0.008,
+                    in_headland: true,
+                });
+                let est = filter.update(&[]);
+                assert!(est.in_headland);
+            }
+
+            // Execute 180-degree semicircle U-turn with radius R = row_spacing_m / 2.
+            let arc_steps = 18usize;
+            let radius = 0.5 * row_spacing_m;
+            let ds_arc = (PI * radius) / (arc_steps as f64);
+            let dtheta_arc = (turn_sign * PI) / (arc_steps as f64);
+            let heading_bias = rng.uniform(-0.0025, 0.0025);
+
+            for _ in 0..arc_steps {
+                true_pose = step_true_pose(true_pose, ds_arc, 0.0, dtheta_arc);
+                filter.predict(OdomStep {
+                    ds_m: ds_arc + rng.normal() * 0.015,
+                    dtheta_rad: dtheta_arc + heading_bias + rng.normal() * 0.006,
+                    dlat_m: rng.normal() * 0.008,
+                    in_headland: true,
+                });
+                filter.update(&[]);
+            }
+
+            // Re-enter the next row and drive while seeing the first 2-4+ trunks.
+            // Filter stays in_headland until update() re-locks on the entry trunks!
+            let mut est = filter.estimate();
+            for step in 0..18 {
+                true_pose = step_true_pose(true_pose, 0.35, 0.0, 0.0);
+                filter.predict(OdomStep {
+                    ds_m: 0.35 + rng.normal() * 0.012,
+                    dtheta_rad: rng.normal() * 0.005,
+                    dlat_m: rng.normal() * 0.006,
+                    in_headland: step < 4,
+                });
+                let obs = observe_trunks(
+                    &slots,
+                    true_pose,
+                    SensorSpec {
+                        max_forward_m: 4.5,
+                        max_lateral_m: 1.4,
+                        pos_noise_m: 0.03,
+                        caliper_noise_m: 0.008,
+                        spurious_posts: 0,
+                    },
+                    &mut rng,
+                );
+                est = filter.update(&obs);
+            }
+
+            if est.matched_row_id == Some(next_row_id) && !est.in_headland {
+                retained_turns += 1;
+            }
+
+            // Drive the rest of the row to reach the far headland for the next U-turn.
+            let target_x = if next_row_id % 2 == 1 {
+                0.0
+            } else {
+                (trees_per_row - 1) as f64
+            };
+            while (true_pose.x_m - target_x).abs() > 0.4 {
+                true_pose = step_true_pose(true_pose, 0.40, 0.0, 0.0);
+                filter.predict(OdomStep {
+                    ds_m: 0.40 + rng.normal() * 0.012,
+                    dtheta_rad: rng.normal() * 0.004,
+                    dlat_m: rng.normal() * 0.006,
+                    in_headland: false,
+                });
+                let obs = observe_trunks(
+                    &slots,
+                    true_pose,
+                    SensorSpec {
+                        max_forward_m: 5.0,
+                        max_lateral_m: 1.4,
+                        pos_noise_m: 0.03,
+                        caliper_noise_m: 0.008,
+                        spurious_posts: 0,
+                    },
+                    &mut rng,
+                );
+                filter.update(&obs);
+            }
+        }
+    }
+
+    let rate = (retained_turns as f64) / (total_turns as f64);
+    eprintln!("SeeTree headland U-turn row retention: {retained_turns}/{total_turns} ({:.1}%)", rate * 100.0);
+    assert!(
+        retained_turns >= (total_turns * 98) / 100,
+        "Headland U-turn row retention {retained_turns}/{total_turns} ({:.1}%) is below 98% gate",
+        rate * 100.0
+    );
+}
+
+#[test]
+fn seetree_determinism_identical_trajectory() {
+    let slots = build_synthetic_orchard(3, 25, 1.0, 3.0, 0xDE7E_1234);
+    let init_pose = Pose2D {
+        x_m: 4.5,
+        y_m: 3.1,
+        theta_rad: 0.05,
+    };
+    let init_std = PoseStd::default();
+
+    let run = || {
+        let mut rng = TestRng::new(0x5555_AAAA);
+        let mut true_pose = Pose2D {
+            x_m: 4.0,
+            y_m: 3.0,
+            theta_rad: 0.0,
+        };
+        let mut filter = SeeTreeFilter::new(&slots, init_pose, init_std, 512, 0x1234_5678)
+            .expect("valid filter");
+        let mut traj = Vec::new();
+        for _ in 0..15 {
+            true_pose = step_true_pose(true_pose, 0.35, 0.0, 0.0);
+            filter.predict(OdomStep {
+                ds_m: 0.35,
+                dtheta_rad: 0.0,
+                dlat_m: 0.0,
+                in_headland: false,
+            });
+            let obs = observe_trunks(
+                &slots,
+                true_pose,
+                SensorSpec {
+                    max_forward_m: 5.0,
+                    max_lateral_m: 1.4,
+                    pos_noise_m: 0.02,
+                    caliper_noise_m: 0.005,
+                    spurious_posts: 1,
+                },
+                &mut rng,
+            );
+            traj.push(filter.update(&obs));
+        }
+        traj
+    };
+
+    let traj_a = run();
+    let traj_b = run();
+    assert_eq!(traj_a, traj_b);
+}
+
+#[test]
+fn seetree_outlier_trellis_post_resilience() {
+    let slots = build_synthetic_orchard(3, 30, 1.0, 3.2, 0x0071_1E12);
+    let mut rng = TestRng::new(0x0071_9999);
+    let mut true_pose = Pose2D {
+        x_m: 6.0,
+        y_m: 3.2,
+        theta_rad: 0.0,
+    };
+    let mut filter = SeeTreeFilter::new(
+        &slots,
+        Pose2D {
+            x_m: 6.6,
+            y_m: 3.4,
+            theta_rad: 0.06,
+        },
+        PoseStd {
+            x_m: 0.8,
+            y_m: 0.3,
+            theta_rad: 0.10,
+        },
+        512,
+        0x4242_4242,
+    )
+    .expect("valid filter");
+
+    // Inject 4 unmapped spurious trellis posts every single frame alongside real trunks.
+    let mut est = filter.estimate();
+    for _ in 0..20 {
+        true_pose = step_true_pose(true_pose, 0.30, 0.0, 0.0);
+        filter.predict(OdomStep {
+            ds_m: 0.30,
+            dtheta_rad: 0.0,
+            dlat_m: 0.0,
+            in_headland: false,
+        });
+        let obs = observe_trunks(
+            &slots,
+            true_pose,
+            SensorSpec {
+                max_forward_m: 5.0,
+                max_lateral_m: 1.4,
+                pos_noise_m: 0.03,
+                caliper_noise_m: 0.008,
+                spurious_posts: 4,
+            },
+            &mut rng,
+        );
+        est = filter.update(&obs);
+        assert!(est.pose.x_m.is_finite() && est.pose.y_m.is_finite() && est.pose.theta_rad.is_finite());
+        assert!(est.n_eff.is_finite() && est.n_eff >= 1.0);
+    }
+
+    let pos_err = ((est.pose.x_m - true_pose.x_m).powi(2)
+        + (est.pose.y_m - true_pose.y_m).powi(2))
+    .sqrt();
+    assert!(
+        pos_err < 0.20,
+        "Filter degraded under spurious posts: pos_err = {pos_err:.3} m"
+    );
+    assert_eq!(est.matched_row_id, Some(1));
+}
+
+#[test]
+fn seetree_validation_and_orientation_sign() {
+    let valid_slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 7,
+            slot_index: 0,
+            x_m: 1.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.08,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 7,
+            slot_index: 1,
+            x_m: 1.0,
+            y_m: 2.0,
+            prior_caliper_m: 0.11,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 3,
+            row_id: 7,
+            slot_index: 2,
+            x_m: 0.0,
+            y_m: 3.0,
+            prior_caliper_m: 0.06,
+            flags: FLAG_EXPECTED_EMPTY,
+        },
+    ];
+    let pose = Pose2D::default();
+    let std = PoseStd::default();
+
+    // Empty slots rejected.
+    assert_eq!(
+        SeeTreeFilter::new(&[], pose, std, 64, 1).unwrap_err(),
+        AlignError::InsufficientSlots
+    );
+    // Zero particles rejected.
+    assert_eq!(
+        SeeTreeFilter::new(&valid_slots, pose, std, 0, 1).unwrap_err(),
+        AlignError::InvalidConfig
+    );
+    // NaN / Inf in pose, std, slots, config rejected cleanly.
+    assert_eq!(
+        SeeTreeFilter::new(
+            &valid_slots,
+            Pose2D { x_m: f64::NAN, y_m: 0.0, theta_rad: 0.0 },
+            std,
+            64,
+            1
+        )
+        .unwrap_err(),
+        AlignError::NonFiniteInput
+    );
+    assert_eq!(
+        SeeTreeFilter::new(
+            &valid_slots,
+            pose,
+            PoseStd { x_m: f64::INFINITY, y_m: 0.1, theta_rad: 0.1 },
+            64,
+            1
+        )
+        .unwrap_err(),
+        AlignError::NonFiniteInput
+    );
+    assert_eq!(
+        SeeTreeFilter::new(
+            &valid_slots,
+            pose,
+            PoseStd { x_m: -0.1, y_m: 0.1, theta_rad: 0.1 },
+            64,
+            1
+        )
+        .unwrap_err(),
+        AlignError::InvalidConfig
+    );
+
+    let mut bad_slots = valid_slots;
+    bad_slots[0].y_m = f64::NEG_INFINITY;
+    assert_eq!(
+        SeeTreeFilter::new(&bad_slots, pose, std, 64, 1).unwrap_err(),
+        AlignError::NonFiniteInput
+    );
+
+    let bad_cfg = SeeTreeConfig {
+        sigma_pos_m: 0.0,
+        ..SeeTreeConfig::default()
+    };
+    assert_eq!(
+        SeeTreeFilter::with_config(&valid_slots, pose, std, 64, 1, bad_cfg).unwrap_err(),
+        AlignError::InvalidConfig
+    );
+
+    // Verify robot-frame (+x forward, +y left) -> ENU orientation when heading +North (PI/2):
+    // Robot at (2.0, 0.0) facing +North (PI/2):
+    //   - Trunk at world (1.0, 2.0) is 2.0 m forward (+x) and 1.0 m left (+y) in robot frame.
+    //   - Trunk at world (1.0, 0.0) is 0.0 m forward and 1.0 m left (+y) in robot frame.
+    let mut filter = SeeTreeFilter::new(
+        &valid_slots,
+        Pose2D {
+            x_m: 2.0,
+            y_m: 0.0,
+            theta_rad: PI / 2.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        32,
+        7,
+    )
+    .expect("valid filter");
+
+    assert_eq!(filter.particle_count(), 32);
+    assert_eq!(filter.particles().len(), 32);
+
+    // Non-finite odom step is ignored cleanly without poisoning particles.
+    filter.predict(OdomStep {
+        ds_m: f64::NAN,
+        dtheta_rad: 0.0,
+        dlat_m: 0.0,
+        in_headland: false,
+    });
+    let est = filter.update(&[
+        LocalTrunkObs {
+            x_m: 2.0,
+            y_m: 1.0,
+            caliper_m: 0.11,
+            confidence: 1.0,
+        },
+        LocalTrunkObs {
+            x_m: 0.0,
+            y_m: 1.0,
+            caliper_m: 0.08,
+            confidence: 1.0,
+        },
+        // Non-finite observation must be skipped cleanly.
+        LocalTrunkObs {
+            x_m: f64::NAN,
+            y_m: 0.0,
+            caliper_m: 0.08,
+            confidence: 1.0,
+        },
+    ]);
+    assert!((est.pose.x_m - 2.0).abs() < 1e-9);
+    assert!((est.pose.y_m - 0.0).abs() < 1e-9);
+    assert!((est.pose.theta_rad - PI / 2.0).abs() < 1e-9);
+    assert_eq!(est.matched_row_id, Some(7));
+}
+
+#[test]
+fn seetree_sparse_hashed_grid_and_asymmetric_orientation() {
+    // Place two distant clusters (> 1500 m apart) to force the open-addressed HashedGrid path,
+    // with 3 asymmetric landmarks around (0, 0) to verify right-handed ENU + robot (+x fwd, +y left).
+    let slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 3,
+            slot_index: 0,
+            x_m: 2.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.07,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 3,
+            slot_index: 1,
+            x_m: 3.5,
+            y_m: 1.2, // left (+y) of +East heading
+            prior_caliper_m: 0.12,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 3,
+            row_id: 3,
+            slot_index: 2,
+            x_m: 5.0,
+            y_m: -0.9, // right (-y) of +East heading
+            prior_caliper_m: 0.05,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 99,
+            row_id: 99,
+            slot_index: 0,
+            x_m: 2000.0,
+            y_m: 2000.0,
+            prior_caliper_m: 0.09,
+            flags: 0,
+        },
+    ];
+
+    // True pose at origin facing +East (theta = 0). Start with biased pose and confirm lock-on.
+    let mut filter = SeeTreeFilter::new(
+        &slots,
+        Pose2D {
+            x_m: 0.35,
+            y_m: -0.25,
+            theta_rad: 0.08,
+        },
+        PoseStd {
+            x_m: 0.6,
+            y_m: 0.4,
+            theta_rad: 0.12,
+        },
+        256,
+        0x50A5_E001,
+    )
+    .expect("valid sparse hashed grid filter");
+
+    let obs = [
+        LocalTrunkObs {
+            x_m: 2.0,
+            y_m: 0.0,
+            caliper_m: 0.07,
+            confidence: 1.0,
+        },
+        LocalTrunkObs {
+            x_m: 3.5,
+            y_m: 1.2,
+            caliper_m: 0.12,
+            confidence: 1.0,
+        },
+        LocalTrunkObs {
+            x_m: 5.0,
+            y_m: -0.9,
+            caliper_m: 0.05,
+            confidence: 1.0,
+        },
+    ];
+
+    let mut est = filter.estimate();
+    for _ in 0..8 {
+        filter.predict(OdomStep {
+            ds_m: 0.0,
+            dtheta_rad: 0.0,
+            dlat_m: 0.0,
+            in_headland: false,
+        });
+        est = filter.update(&obs);
+    }
+
+    let err = (est.pose.x_m.powi(2) + est.pose.y_m.powi(2)).sqrt();
+    assert!(
+        err < 0.15,
+        "Sparse hashed grid failed asymmetric orientation convergence: err = {err:.3} m, pose = {:?}",
+        est.pose
+    );
+    assert!(est.pose.theta_rad.abs() < 0.08);
+    assert_eq!(est.matched_row_id, Some(3));
+}

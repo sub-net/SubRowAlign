@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-rowalign
+Description: SubRowAlign C99 planting-row registration and trunk localization library
+URL: https://git.exil.es/algo/SubRowAlign
+Version: @VERSION@
+Libs: -L${libdir} -lsub_rowalign
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

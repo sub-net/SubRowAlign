@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-rowalign-core",
+    "crates/sub-rowalign-cli",
+    "crates/sub-rowalign-ffi",
+    "crates/sub-rowalign-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubRowAlign"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubRowAlign contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

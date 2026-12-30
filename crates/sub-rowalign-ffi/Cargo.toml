@@ -1,0 +1,19 @@
+[package]
+name = "sub-rowalign-ffi"
+description = "C99 FFI (cdylib + staticlib + rlib) for SubRowAlign planting-row registration and trunk localization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["registration", "row-alignment", "particle-filter", "ffi", "c99"]
+categories = ["algorithms", "science::robotics", "api-bindings"]
+
+[lib]
+name = "sub_rowalign"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-rowalign-core = { path = "../sub-rowalign-core" }
