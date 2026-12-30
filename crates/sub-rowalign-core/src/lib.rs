@@ -79,14 +79,6 @@ pub struct RowAlignWorkspace {
     raw_coords: Vec<RowCoord>,
     aligned_dets: Vec<graph::AlignedDetection>,
     out_of_corridor_ids: Vec<u64>,
-    #[cfg(feature = "simd")]
-    proj_x: Vec<f64>,
-    #[cfg(feature = "simd")]
-    proj_y: Vec<f64>,
-    #[cfg(feature = "simd")]
-    proj_s: Vec<f64>,
-    #[cfg(feature = "simd")]
-    proj_n: Vec<f64>,
     ransac_scratch: ransac::RansacScratch,
     graph: graph::NeighborhoodGraph,
     dtw_scratch: dtw::DtwScratch,
@@ -108,14 +100,6 @@ impl RowAlignWorkspace {
             raw_coords: Vec::with_capacity(detections_cap),
             aligned_dets: Vec::with_capacity(detections_cap),
             out_of_corridor_ids: Vec::new(),
-            #[cfg(feature = "simd")]
-            proj_x: Vec::with_capacity(detections_cap),
-            #[cfg(feature = "simd")]
-            proj_y: Vec::with_capacity(detections_cap),
-            #[cfg(feature = "simd")]
-            proj_s: Vec::with_capacity(detections_cap),
-            #[cfg(feature = "simd")]
-            proj_n: Vec::with_capacity(detections_cap),
             ransac_scratch: ransac::RansacScratch::with_capacity(detections_cap),
             graph: graph::NeighborhoodGraph::default(),
             dtw_scratch: dtw::DtwScratch::with_capacity(slots_cap, detections_cap),
@@ -195,44 +179,6 @@ fn apply_stage1_transform(
             let b_u = (stage1.se2.tx_m - ax0) * tx0 + (stage1.se2.ty_m - ay0) * ty0;
             let b_n = -(stage1.se2.tx_m - ax0) * ty0 + (stage1.se2.ty_m - ay0) * tx0;
 
-            #[cfg(feature = "simd")]
-            {
-                let m = detections.len();
-                ws.proj_x.clear();
-                ws.proj_y.clear();
-                ws.proj_x.reserve(m);
-                ws.proj_y.reserve(m);
-                for det in detections {
-                    ws.proj_x.push(det.x_m);
-                    ws.proj_y.push(det.y_m);
-                }
-                ws.proj_s.resize(m, 0.0);
-                ws.proj_n.resize(m, 0.0);
-                simd::project_affine_f64_batch(
-                    &ws.proj_x,
-                    &ws.proj_y,
-                    a_ux,
-                    a_uy,
-                    b_u,
-                    b_n,
-                    &mut ws.proj_s,
-                    &mut ws.proj_n,
-                );
-                for (i, det) in detections.iter().enumerate() {
-                    let n_m = ws.proj_n[i];
-                    if frame::abs_f64(n_m) <= cfg.max_cross_track_m {
-                        ws.aligned_dets.push(graph::AlignedDetection {
-                            det: *det,
-                            s_m: ws.proj_s[i],
-                            n_m,
-                        });
-                    } else {
-                        ws.out_of_corridor_ids.push(det.detection_id);
-                    }
-                }
-            }
-
-            #[cfg(not(feature = "simd"))]
             for det in detections {
                 let n_m = -a_uy * det.x_m + a_ux * det.y_m + b_n;
                 if frame::abs_f64(n_m) <= cfg.max_cross_track_m {
@@ -359,18 +305,8 @@ pub fn align_row_with_scratch(
     };
 
     // Validate detections and project onto raw row frame.
-    ws.frame.project_detections_batch(
-        detections,
-        &mut ws.raw_coords,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_x,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_y,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_s,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_n,
-    )?;
+    ws.frame
+        .project_detections_batch(detections, &mut ws.raw_coords)?;
 
     // Stage 1: Global 1D / 2D SE(2) Hough/RANSAC registration.
     let stage1 = ransac::estimate_row_transform_with_scratch(
@@ -434,18 +370,8 @@ pub fn align_row_profiled(
         ws.frame.median_spacing_m()
     };
 
-    ws.frame.project_detections_batch(
-        detections,
-        &mut ws.raw_coords,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_x,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_y,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_s,
-        #[cfg(feature = "simd")]
-        &mut ws.proj_n,
-    )?;
+    ws.frame
+        .project_detections_batch(detections, &mut ws.raw_coords)?;
     let t2 = Instant::now();
 
     let stage1 = ransac::estimate_row_transform_with_scratch(
@@ -518,12 +444,25 @@ pub fn align_rows_parallel(
     let available = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let num_threads = if threads == 0 { available } else { threads }
-        .min(rows.len())
-        .max(1);
+    let num_threads = if threads == 0 {
+        available.min(rows.len().div_ceil(10)).clamp(1, 12)
+    } else {
+        threads.clamp(1, rows.len())
+    };
+
+    let mut max_slots = 0usize;
+    let mut max_dets = 0usize;
+    for &(slots, dets) in rows {
+        if slots.len() > max_slots {
+            max_slots = slots.len();
+        }
+        if dets.len() > max_dets {
+            max_dets = dets.len();
+        }
+    }
 
     if num_threads == 1 {
-        let mut ws = RowAlignWorkspace::new();
+        let mut ws = RowAlignWorkspace::with_capacity(max_slots, max_dets);
         let mut out = Vec::with_capacity(rows.len());
         for &(slots, dets) in rows {
             out.push(align_row_with_scratch(slots, dets, cfg, &mut ws)?);
@@ -533,16 +472,17 @@ pub fn align_rows_parallel(
 
     let next_idx = AtomicUsize::new(0);
     let has_error = AtomicBool::new(false);
+    let per_worker_cap = rows.len().div_ceil(num_threads) + 2;
 
     let per_thread: Vec<Vec<(usize, Result<RowAlignResult, AlignError>)>> =
         std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_threads);
-            for _ in 0..num_threads {
+            let mut handles = Vec::with_capacity(num_threads - 1);
+            for _ in 1..num_threads {
                 let next_ref = &next_idx;
                 let err_ref = &has_error;
                 handles.push(s.spawn(move || {
-                    let mut ws = RowAlignWorkspace::new();
-                    let mut local = Vec::with_capacity(rows.len().div_ceil(num_threads) + 2);
+                    let mut ws = RowAlignWorkspace::with_capacity(max_slots, max_dets);
+                    let mut local = Vec::with_capacity(per_worker_cap);
                     loop {
                         if err_ref.load(Ordering::Relaxed) {
                             break;
@@ -562,7 +502,27 @@ pub fn align_rows_parallel(
                 }));
             }
 
+            // Execute worker 0 directly on the calling thread to eliminate 1 spawn + wakeup latency.
+            let mut ws0 = RowAlignWorkspace::with_capacity(max_slots, max_dets);
+            let mut local0 = Vec::with_capacity(per_worker_cap);
+            loop {
+                if has_error.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= rows.len() {
+                    break;
+                }
+                let (slots, dets) = rows[idx];
+                let res = align_row_with_scratch(slots, dets, cfg, &mut ws0);
+                if res.is_err() {
+                    has_error.store(true, Ordering::Relaxed);
+                }
+                local0.push((idx, res));
+            }
+
             let mut collected = Vec::with_capacity(num_threads);
+            collected.push(local0);
             for h in handles {
                 collected.push(h.join().expect("align_rows_parallel worker panicked"));
             }

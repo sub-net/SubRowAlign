@@ -70,16 +70,6 @@ pub struct RowFrame {
     total_length_m: f64,
     /// Median consecutive slot spacing in metres.
     median_spacing_m: f64,
-    #[cfg(feature = "simd")]
-    seg_dx: Vec<f64>,
-    #[cfg(feature = "simd")]
-    seg_dy: Vec<f64>,
-    #[cfg(feature = "simd")]
-    seg_len_tmp: Vec<f64>,
-    #[cfg(feature = "simd")]
-    seg_tx_tmp: Vec<f64>,
-    #[cfg(feature = "simd")]
-    seg_ty_tmp: Vec<f64>,
 }
 
 impl RowFrame {
@@ -179,55 +169,6 @@ impl RowFrame {
             self.slot_flags.push(slot.flags);
         }
 
-        #[cfg(feature = "simd")]
-        {
-            let m = n - 1;
-            self.seg_dx.clear();
-            self.seg_dy.clear();
-            self.seg_dx.reserve(m);
-            self.seg_dy.reserve(m);
-            for k in 0..m {
-                let a = self.slots[k];
-                let b = self.slots[k + 1];
-                let dx = b.x_m - a.x_m;
-                let dy = b.y_m - a.y_m;
-                let d2 = dx * dx + dy * dy;
-                if !d2.is_finite() || d2 <= 1e-18 {
-                    return Err(AlignError::DegenerateRowGeometry);
-                }
-                self.seg_dx.push(dx);
-                self.seg_dy.push(dy);
-            }
-            self.seg_len_tmp.resize(m, 0.0);
-            self.seg_tx_tmp.resize(m, 0.0);
-            self.seg_ty_tmp.resize(m, 0.0);
-            crate::simd::normalize_segments_f64(
-                &self.seg_dx,
-                &self.seg_dy,
-                &mut self.seg_len_tmp,
-                &mut self.seg_tx_tmp,
-                &mut self.seg_ty_tmp,
-            );
-            for k in 0..m {
-                let a = self.slots[k];
-                let len = self.seg_len_tmp[k];
-                self.segments.push(RowSegment {
-                    ax: a.x_m,
-                    ay: a.y_m,
-                    tx: self.seg_tx_tmp[k],
-                    ty: self.seg_ty_tmp[k],
-                    len,
-                    s0: cum_s,
-                });
-                if compute_median {
-                    seg_lens.push(len);
-                }
-                cum_s += len;
-                self.slot_s.push(cum_s);
-            }
-        }
-
-        #[cfg(not(feature = "simd"))]
         for k in 0..(n - 1) {
             let a = self.slots[k];
             let b = self.slots[k + 1];
@@ -321,42 +262,6 @@ impl RowFrame {
             self.slot_ty.reserve(n);
             self.slot_tx.push(self.segments[0].tx);
             self.slot_ty.push(self.segments[0].ty);
-            #[cfg(feature = "simd")]
-            {
-                let inner = n.saturating_sub(2);
-                if inner > 0 {
-                    self.seg_dx.clear();
-                    self.seg_dy.clear();
-                    self.seg_dx.reserve(inner);
-                    self.seg_dy.reserve(inner);
-                    for k in 1..(n - 1) {
-                        let a = self.segments[k - 1];
-                        let b = self.segments[k];
-                        let sx = a.tx + b.tx;
-                        let sy = a.ty + b.ty;
-                        if sx * sx + sy * sy > 1e-18 {
-                            self.seg_dx.push(sx);
-                            self.seg_dy.push(sy);
-                        } else {
-                            self.seg_dx.push(b.tx);
-                            self.seg_dy.push(b.ty);
-                        }
-                    }
-                    self.seg_len_tmp.resize(inner, 0.0);
-                    self.seg_tx_tmp.resize(inner, 0.0);
-                    self.seg_ty_tmp.resize(inner, 0.0);
-                    crate::simd::normalize_segments_f64(
-                        &self.seg_dx,
-                        &self.seg_dy,
-                        &mut self.seg_len_tmp,
-                        &mut self.seg_tx_tmp,
-                        &mut self.seg_ty_tmp,
-                    );
-                    self.slot_tx.extend_from_slice(&self.seg_tx_tmp[..inner]);
-                    self.slot_ty.extend_from_slice(&self.seg_ty_tmp[..inner]);
-                }
-            }
-            #[cfg(not(feature = "simd"))]
             for k in 1..(n - 1) {
                 let a = self.segments[k - 1];
                 let b = self.segments[k];
@@ -448,21 +353,40 @@ impl RowFrame {
     }
 
     /// Exact outward chord-bounded segment search starting from initial segment `k0`.
+    ///
+    /// Uses the exact perpendicular chord envelope `v_min = max(0, |v_q| - max_chord_dev_m)`
+    /// so off-centerline detections (e.g. skewed row ends) prune non-neighbor segments in O(1).
     #[inline]
-    fn project_chord_monotonic_from(&self, x_m: f64, y_m: f64, u_q: f64, k0: usize) -> (RowCoord, usize) {
+    fn project_chord_monotonic_from(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        u_q: f64,
+        v_q: f64,
+        k0: usize,
+    ) -> (RowCoord, usize) {
         let num_segs = self.segments.len();
         let (mut best_d2, mut best_s, mut best_n) = self.eval_segment(k0, x_m, y_m);
         let mut best_k = k0;
 
+        let v_excess = abs_f64(v_q) - self.max_chord_dev_m;
+        let v_min_d2 = if v_excess > 0.0 {
+            v_excess * v_excess
+        } else {
+            0.0
+        };
+        let mut du_budget = best_d2 - v_min_d2;
+
         let mut k = k0 + 1;
         while k < num_segs {
             let du = self.slot_chord_u[k] - u_q;
-            if du > 0.0 && du * du >= best_d2 {
+            if du > 0.0 && du * du >= du_budget {
                 break;
             }
             let (d2, s, n_val) = self.eval_segment(k, x_m, y_m);
             if d2 < best_d2 {
                 best_d2 = d2;
+                du_budget = best_d2 - v_min_d2;
                 best_s = s;
                 best_n = n_val;
                 best_k = k;
@@ -474,12 +398,13 @@ impl RowFrame {
         while kl > 0 {
             kl -= 1;
             let du = u_q - self.slot_chord_u[kl + 1];
-            if du > 0.0 && du * du >= best_d2 {
+            if du > 0.0 && du * du >= du_budget {
                 break;
             }
             let (d2, s, n_val) = self.eval_segment(kl, x_m, y_m);
             if d2 < best_d2 || (d2 == best_d2 && kl < best_k) {
                 best_d2 = d2;
+                du_budget = best_d2 - v_min_d2;
                 best_s = s;
                 best_n = n_val;
                 best_k = kl;
@@ -519,14 +444,17 @@ impl RowFrame {
         }
 
         if self.is_chord_monotonic {
-            let u_q = (x_m - self.ax0) * self.tx0 + (y_m - self.ay0) * self.ty0;
+            let rx = x_m - self.ax0;
+            let ry = y_m - self.ay0;
+            let u_q = rx * self.tx0 + ry * self.ty0;
+            let v_q = -self.ty0 * rx + self.tx0 * ry;
             let num_segs = self.segments.len();
             let k0 = self
                 .slot_chord_u
                 .partition_point(|&u| u <= u_q)
                 .saturating_sub(1)
                 .min(num_segs - 1);
-            return self.project_chord_monotonic_from(x_m, y_m, u_q, k0).0;
+            return self.project_chord_monotonic_from(x_m, y_m, u_q, v_q, k0).0;
         }
 
         self.project_full_scan(x_m, y_m)
@@ -546,7 +474,10 @@ impl RowFrame {
         }
 
         if self.is_chord_monotonic {
-            let u_q = (x_m - self.ax0) * self.tx0 + (y_m - self.ay0) * self.ty0;
+            let rx = x_m - self.ax0;
+            let ry = y_m - self.ay0;
+            let u_q = rx * self.tx0 + ry * self.ty0;
+            let v_q = -self.ty0 * rx + self.tx0 * ry;
             let num_segs = self.segments.len();
             let mut k0 = (*hint).min(num_segs - 1);
 
@@ -579,7 +510,7 @@ impl RowFrame {
                 }
             }
 
-            let (coord, best_k) = self.project_chord_monotonic_from(x_m, y_m, u_q, k0);
+            let (coord, best_k) = self.project_chord_monotonic_from(x_m, y_m, u_q, v_q, k0);
             *hint = best_k;
             return coord;
         }
@@ -587,62 +518,14 @@ impl RowFrame {
         self.project_full_scan(x_m, y_m)
     }
 
-    /// Validates and batch-projects detections onto this row frame using SIMD affine
-    /// projection on straight/chord-monotonic rows when `simd` is enabled.
-    #[allow(clippy::too_many_arguments)]
+    /// Validates and projects detections onto this row frame with zero temporary copies.
     pub(crate) fn project_detections_batch(
         &self,
         detections: &[TrunkDetection],
         out: &mut Vec<RowCoord>,
-        #[cfg(feature = "simd")] xs_buf: &mut Vec<f64>,
-        #[cfg(feature = "simd")] ys_buf: &mut Vec<f64>,
-        #[cfg(feature = "simd")] s_buf: &mut Vec<f64>,
-        #[cfg(feature = "simd")] n_buf: &mut Vec<f64>,
     ) -> Result<(), AlignError> {
-        let m = detections.len();
         out.clear();
-        out.reserve(m);
-
-        #[cfg(feature = "simd")]
-        if self.is_straight && m >= 4 {
-            xs_buf.clear();
-            ys_buf.clear();
-            xs_buf.reserve(m);
-            ys_buf.reserve(m);
-            for det in detections {
-                if !det.x_m.is_finite()
-                    || !det.y_m.is_finite()
-                    || det.caliper_m.is_infinite()
-                    || !det.confidence.is_finite()
-                {
-                    return Err(AlignError::NonFiniteInput);
-                }
-                xs_buf.push(det.x_m);
-                ys_buf.push(det.y_m);
-            }
-            s_buf.resize(m, 0.0);
-            n_buf.resize(m, 0.0);
-            let b_u = -(self.ax0 * self.tx0 + self.ay0 * self.ty0);
-            let b_n = self.ax0 * self.ty0 - self.ay0 * self.tx0;
-            crate::simd::project_affine_f64_batch(
-                xs_buf,
-                ys_buf,
-                self.tx0,
-                self.ty0,
-                b_u,
-                b_n,
-                s_buf,
-                n_buf,
-            );
-            for i in 0..m {
-                out.push(RowCoord {
-                    along_track_m: s_buf[i],
-                    cross_track_m: n_buf[i],
-                });
-            }
-            return Ok(());
-        }
-
+        out.reserve(detections.len());
         let mut hint = 0usize;
         for det in detections {
             if !det.x_m.is_finite()

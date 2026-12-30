@@ -26,6 +26,7 @@ pub(crate) fn fast_floor_f32(x: f32) -> i32 {
 }
 
 /// Division-free fast reciprocal square root `1 / sqrt(x)` for positive normal `f32` (< 2e-6 rel err).
+#[cfg(not(feature = "std"))]
 #[inline(always)]
 pub(crate) fn fast_inv_sqrt_f32(x: f32) -> f32 {
     let half_x = 0.5 * x;
@@ -41,19 +42,33 @@ pub(crate) fn fast_sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
-    x * fast_inv_sqrt_f32(x)
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        x * fast_inv_sqrt_f32(x)
+    }
 }
 
 /// Division-free full-precision `1 / sqrt(x)` for positive normal `f64` (< 1e-15 rel err).
 #[inline(always)]
 pub(crate) fn fast_inv_sqrt_f64(x: f64) -> f64 {
-    let half_x = 0.5 * x;
-    let mut y = f64::from_bits(0x5fe6_eb50_c7b5_37a9 - (x.to_bits() >> 1));
-    y *= 1.5 - half_x * y * y;
-    y *= 1.5 - half_x * y * y;
-    y *= 1.5 - half_x * y * y;
-    y *= 1.5 - half_x * y * y;
-    y
+    #[cfg(feature = "std")]
+    {
+        1.0 / x.sqrt()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let half_x = 0.5 * x;
+        let mut y = f64::from_bits(0x5fe6_eb50_c7b5_37a9 - (x.to_bits() >> 1));
+        y *= 1.5 - half_x * y * y;
+        y *= 1.5 - half_x * y * y;
+        y *= 1.5 - half_x * y * y;
+        y *= 1.5 - half_x * y * y;
+        y
+    }
 }
 
 /// Division-free full-precision `sqrt(x)` for non-negative `f64` (< 1e-15 rel err, zero `libm` calls).
@@ -62,7 +77,14 @@ pub(crate) fn fast_sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
-    x * fast_inv_sqrt_f64(x)
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        x * fast_inv_sqrt_f64(x)
+    }
 }
 
 /// Branchless simultaneous `(sin(x), cos(x))` for bounded angles `|x| <= 1e6` (< 1e-11 max error).

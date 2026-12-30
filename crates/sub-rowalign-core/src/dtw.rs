@@ -190,18 +190,20 @@ pub(crate) fn align_sequence_with_scratch(
 
     // Forward sparse O(|E| + N) monotonic prefix-max DP:
     // f_gain[e] = max gain of a strictly increasing chain ending at edge e.
-    sc.f_gain.clear();
-    sc.f_gain.resize(num_edges, 0.0);
-    sc.prev_edge.clear();
-    sc.prev_edge.resize(num_edges, NONE_EDGE);
-    sc.slot_best_v.clear();
+    if sc.f_gain.len() < num_edges {
+        sc.f_gain.resize(num_edges, 0.0);
+    }
+    if sc.prev_edge.len() < num_edges {
+        sc.prev_edge.resize(num_edges, NONE_EDGE);
+    }
     sc.slot_best_v.resize(n, 0.0);
-    sc.slot_best_e.clear();
+    sc.slot_best_v[..n].fill(0.0);
     sc.slot_best_e.resize(n, NONE_EDGE);
-    sc.pref_v.clear();
+    sc.slot_best_e[..n].fill(NONE_EDGE);
     sc.pref_v.resize(n, 0.0);
-    sc.pref_e.clear();
+    sc.pref_v[0] = 0.0;
     sc.pref_e.resize(n, NONE_EDGE);
+    sc.pref_e[0] = NONE_EDGE;
 
     let mut opt_gain = 0.0_f64;
     let mut opt_end = NONE_EDGE;
@@ -257,10 +259,11 @@ pub(crate) fn align_sequence_with_scratch(
     }
 
     // Backward sparse O(|E| + N) monotonic suffix-max DP (reuses `slot_best_v` and `pref_v`).
-    sc.b_gain.clear();
-    sc.b_gain.resize(num_edges, 0.0);
-    sc.slot_best_v.fill(0.0);
-    sc.pref_v.fill(0.0);
+    if sc.b_gain.len() < num_edges {
+        sc.b_gain.resize(num_edges, 0.0);
+    }
+    sc.slot_best_v[..n].fill(0.0);
+    sc.pref_v[n - 1] = 0.0;
     let mut valid_suffix = n - 1;
 
     for i in (0..m).rev() {

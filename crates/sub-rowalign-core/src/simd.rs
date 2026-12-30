@@ -5,19 +5,18 @@
 //! `#![forbid(unsafe_code)]` and this module is not compiled.
 //!
 //! Supported SIMD backends:
-//! - `x86_64` AVX2 + FMA (8-wide `f32`, 4-wide `f64`) — runtime-dispatched with `std`,
-//!   compile-time-dispatched in `#![no_std]` when built with `+avx2,+fma`.
-//! - `x86_64` SSE4.1 (4-wide `f32`, 2-wide `f64`) — runtime-dispatched with `std`,
+//! - `x86_64` AVX2 + FMA (8-particle-parallel `f32`, 4-wide `f64`) — runtime-dispatched with
+//!   `std`, compile-time-dispatched in `#![no_std]` when built with `+avx2,+fma`.
+//! - `x86_64` SSE4.1 (4-particle-parallel `f32`, 2-wide `f64`) — runtime-dispatched with `std`,
 //!   compile-time-dispatched in `#![no_std]` when built with `+sse4.1`.
-//! - `aarch64` NEON (4-wide `f32`, 2-wide `f64`) — compile-time-dispatched.
-//! - `wasm32` SIMD128 (4-wide `f32`, 2-wide `f64`) — compile-time-dispatched with `+simd128`.
+//! - `aarch64` NEON (4-particle-parallel `f32`, 2-wide `f64`) — compile-time-dispatched.
+//! - `wasm32` SIMD128 (4-particle-parallel `f32`, 2-wide `f64`) — compile-time-dispatched with
+//!   `+simd128`.
 //! - Portable scalar fallback on all other targets.
 
-use crate::math::{
-    abs_f32, fast_exp_neg_f32, fast_inv_sqrt_f64, fast_sincos_f32, fast_sqrt_f32, wrap_angle_f32,
-};
+use crate::math::{abs_f32, fast_exp_neg_f32, fast_sincos_f32, wrap_angle_f32};
 use crate::seetree::{
-    CellSpan, GridCellBlock8, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32, NO_ROW,
+    eval_cell_caliper_scalar, eval_cell_pos_only_scalar, GridSlot, MatchParams, ValidObs, NO_ROW,
 };
 use crate::types::Particle;
 
@@ -118,113 +117,39 @@ pub(crate) fn active_backend_name() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Scalar reference kernels (used as fallback and tail handlers)
+// Scalar reference kernels (fallback and tail handlers)
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn huber_nll_scalar(r: f32) -> f32 {
-    let ar = abs_f32(r);
-    if ar <= HUBER_DELTA_F32 {
-        0.5 * ar * ar
-    } else {
-        HUBER_DELTA_F32 * (ar - HALF_HUBER_DELTA_F32)
+fn resolve_dominant_row(
+    r0: u32,
+    c0: u16,
+    d0: f32,
+    r1: u32,
+    c1: u16,
+    d1: f32,
+    extra: &[(u32, u16, f32)],
+) -> (u32, u16, f32) {
+    let mut dom_row = r0;
+    let mut dom_count = c0;
+    let mut dom_d2 = d0;
+    if r1 != NO_ROW
+        && (c1 > dom_count || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
+    {
+        dom_row = r1;
+        dom_count = c1;
+        dom_d2 = d1;
     }
-}
-
-#[inline(always)]
-pub(crate) fn eval_blocks_caliper_scalar(
-    blocks: &[GridCellBlock8],
-    slot_count: usize,
-    wx: f32,
-    wy: f32,
-    obs_caliper: f32,
-    mp: &MatchParams,
-    best: &mut (f32, u32, f32),
-) {
-    let max_d2 = mp.max_dist_sq;
-    let huber_sq = mp.huber_pos_sq;
-    let inv_sp2 = mp.inv_sigma_pos2;
-    let inv_sp = mp.inv_sigma_pos;
-    let inv_sw = mp.inv_sigma_width;
-
-    let mut best_nll = best.0;
-    let mut best_row = best.1;
-    let mut best_d2 = best.2;
-
-    let mut rem = slot_count;
-    for blk in blocks {
-        let lanes = rem.min(8);
-        rem -= lanes;
-        for k in 0..lanes {
-            let dx = wx - blk.xs[k];
-            let dy = wy - blk.ys[k];
-            let d2 = dx * dx + dy * dy;
-            if d2 > max_d2 {
-                continue;
-            }
-            let nll_pos = if d2 <= huber_sq {
-                0.5 * d2 * inv_sp2
-            } else {
-                HUBER_DELTA_F32 * (fast_sqrt_f32(d2) * inv_sp - HALF_HUBER_DELTA_F32)
-            };
-            if nll_pos >= best_nll {
-                continue;
-            }
-            let cal = blk.cals[k];
-            let nll_w = if cal > 0.0 {
-                huber_nll_scalar((obs_caliper - cal) * inv_sw)
-            } else {
-                0.5
-            };
-            let nll = nll_pos + nll_w;
-            if nll < best_nll {
-                best_nll = nll;
-                best_row = blk.row_ids[k];
-                best_d2 = d2;
-            }
+    for &(rid, cnt, d2_sum) in extra {
+        if cnt > dom_count
+            || (cnt == dom_count && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
+        {
+            dom_row = rid;
+            dom_count = cnt;
+            dom_d2 = d2_sum;
         }
     }
-
-    *best = (best_nll, best_row, best_d2);
-}
-
-#[inline(always)]
-pub(crate) fn eval_blocks_pos_only_scalar(
-    blocks: &[GridCellBlock8],
-    slot_count: usize,
-    wx: f32,
-    wy: f32,
-    mp: &MatchParams,
-    best: &mut (f32, u32, f32),
-) {
-    let mut best_local_d2 = best.2;
-    let mut found_row = best.1;
-
-    let mut rem = slot_count;
-    for blk in blocks {
-        let lanes = rem.min(8);
-        rem -= lanes;
-        for k in 0..lanes {
-            let dx = wx - blk.xs[k];
-            let dy = wy - blk.ys[k];
-            let d2 = dx * dx + dy * dy;
-            if d2 < best_local_d2 {
-                best_local_d2 = d2;
-                found_row = blk.row_ids[k];
-            }
-        }
-    }
-
-    if found_row != best.1 || best_local_d2 < best.2 {
-        let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
-            0.5 * best_local_d2 * mp.inv_sigma_pos2
-        } else {
-            HUBER_DELTA_F32 * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
-        };
-        if nll_pos < best.0 {
-            *best = (nll_pos, found_row, best_local_d2);
-        }
-    }
+    (dom_row, dom_count, dom_d2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,8 +162,8 @@ fn eval_particles_dilated_scalar(
     nx: u32,
     ny: u32,
     inv_cell_m: f32,
-    cells: &[CellSpan],
-    blocks: &[GridCellBlock8],
+    offsets: &[u32],
+    slots: &[GridSlot],
     mp: &MatchParams,
     step_ll: &mut [f32],
     particle_row: &mut [u32],
@@ -276,30 +201,15 @@ fn eval_particles_dilated_scalar(
                 let cx = (wx * inv_cell_m) as u32;
                 let cy = (wy * inv_cell_m) as u32;
                 if cx < nx && cy < ny {
-                    let span = cells[(cy as usize) * nx_usize + (cx as usize)];
-                    if span.slot_count > 0 {
-                        let b_start = span.block_start as usize;
-                        let b_count = (span.slot_count as usize).div_ceil(8);
-                        let slice = &blocks[b_start..b_start + b_count];
+                    let idx = (cy as usize) * nx_usize + (cx as usize);
+                    let start = offsets[idx] as usize;
+                    let end = offsets[idx + 1] as usize;
+                    if start < end {
+                        let slice = &slots[start..end];
                         if obs.has_caliper {
-                            eval_blocks_caliper_scalar(
-                                slice,
-                                span.slot_count as usize,
-                                wx,
-                                wy,
-                                obs.caliper_m,
-                                mp,
-                                &mut best,
-                            );
+                            eval_cell_caliper_scalar(slice, wx, wy, obs.caliper_m, mp, &mut best);
                         } else {
-                            eval_blocks_pos_only_scalar(
-                                slice,
-                                span.slot_count as usize,
-                                wx,
-                                wy,
-                                mp,
-                                &mut best,
-                            );
+                            eval_cell_pos_only_scalar(slice, wx, wy, mp, &mut best);
                         }
                     }
                 }
@@ -361,38 +271,6 @@ fn eval_particles_dilated_scalar(
     }
 
     (min_ll, max_ll)
-}
-
-#[inline(always)]
-fn resolve_dominant_row(
-    r0: u32,
-    c0: u16,
-    d0: f32,
-    r1: u32,
-    c1: u16,
-    d1: f32,
-    extra: &[(u32, u16, f32)],
-) -> (u32, u16, f32) {
-    let mut dom_row = r0;
-    let mut dom_count = c0;
-    let mut dom_d2 = d0;
-    if r1 != NO_ROW
-        && (c1 > dom_count || (c1 == dom_count && (d1 < dom_d2 || (d1 == dom_d2 && r1 < dom_row))))
-    {
-        dom_row = r1;
-        dom_count = c1;
-        dom_d2 = d1;
-    }
-    for &(rid, cnt, d2_sum) in extra {
-        if cnt > dom_count
-            || (cnt == dom_count && (d2_sum < dom_d2 || (d2_sum == dom_d2 && rid < dom_row)))
-        {
-            dom_row = rid;
-            dom_count = cnt;
-            dom_d2 = d2_sum;
-        }
-    }
-    (dom_row, dom_count, dom_d2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,25 +394,6 @@ fn compute_estimate_moments_scalar(
     (xm, ym, theta_mean, vx, vy, vt)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn project_affine_f64_scalar(
-    xs: &[f64],
-    ys: &[f64],
-    a_ux: f64,
-    a_uy: f64,
-    b_u: f64,
-    b_n: f64,
-    out_s: &mut [f64],
-    out_n: &mut [f64],
-) {
-    for i in 0..xs.len() {
-        let x = xs[i];
-        let y = ys[i];
-        out_s[i] = a_ux * x + a_uy * y + b_u;
-        out_n[i] = -a_uy * x + a_ux * y + b_n;
-    }
-}
-
 fn count_line_inliers_scalar(s: &[f32], n: &[f32], slope: f32, intercept: f32, tol: f32) -> usize {
     let mut cnt = 0usize;
     for i in 0..s.len() {
@@ -543,62 +402,6 @@ fn count_line_inliers_scalar(s: &[f32], n: &[f32], slope: f32, intercept: f32, t
         }
     }
     cnt
-}
-
-#[allow(clippy::too_many_arguments)]
-fn score_mlesac_residuals_scalar(
-    ds: &[f32],
-    dn: &[f32],
-    det_cal: &[f32],
-    slot_cal: &[f32],
-    inv_tol2: f32,
-    inv_max_n2: f32,
-    inv_cal_sigma: f32,
-    mut out_rew: Option<&mut [f32]>,
-) -> (f64, f64) {
-    let mut mlesac = 0.0_f64;
-    let mut res_sum = 0.0_f64;
-    for i in 0..ds.len() {
-        let ds_i = ds[i];
-        let dn_i = dn[i];
-        let err2 = ds_i * ds_i + dn_i * dn_i;
-        let g = ds_i * ds_i * inv_tol2 + dn_i * dn_i * inv_max_n2;
-        let geom_norm2 = if g < 1.5 { g } else { 1.5 };
-        let dc = det_cal[i];
-        let sc = slot_cal[i];
-        let cal_norm2 = if inv_cal_sigma > 0.0 && dc > 0.0 && sc > 0.0 {
-            let diff = abs_f32(dc - sc) * inv_cal_sigma;
-            let z = if diff < 2.5 { diff } else { 2.5 };
-            let zn = z * 0.4;
-            zn * zn
-        } else {
-            0.0
-        };
-        let r = 1.0 - 0.35 * geom_norm2 - 0.30 * cal_norm2;
-        let rew = if r > 0.1 { r } else { 0.1 };
-        if let Some(buf) = out_rew.as_deref_mut() {
-            buf[i] = rew;
-        }
-        mlesac += rew as f64;
-        res_sum += err2 as f64;
-    }
-    (mlesac, res_sum)
-}
-
-fn normalize_segments_scalar(
-    dx: &[f64],
-    dy: &[f64],
-    out_len: &mut [f64],
-    out_tx: &mut [f64],
-    out_ty: &mut [f64],
-) {
-    for i in 0..dx.len() {
-        let d2 = dx[i] * dx[i] + dy[i] * dy[i];
-        let inv = fast_inv_sqrt_f64(d2);
-        out_len[i] = d2 * inv;
-        out_tx[i] = dx[i] * inv;
-        out_ty[i] = dy[i] * inv;
-    }
 }
 
 fn sum_w2_scalar(weights: &[f32]) -> f64 {
@@ -611,7 +414,7 @@ fn sum_w2_scalar(weights: &[f32]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// x86_64 AVX2 + FMA kernels (8-wide f32, 4-wide f64)
+// x86_64 AVX2 + FMA kernels (8-particle-parallel f32, 4-wide f64)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(
@@ -622,28 +425,18 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     use super::{
-        count_line_inliers_scalar, eval_blocks_caliper_scalar, eval_blocks_pos_only_scalar,
-        predict_particles_scalar, project_affine_f64_scalar, resolve_dominant_row,
-        score_mlesac_residuals_scalar,
+        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
+        resolve_dominant_row,
     };
-    use crate::math::{fast_exp_neg_f32, fast_sqrt_f32, wrap_angle_f32};
+    use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
-        CellSpan, GridCellBlock8, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
+        huber_nll_f32, GridSlot, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
         NO_ROW,
     };
     use crate::types::Particle;
 
-    #[inline(always)]
-    unsafe fn hsum_ps_avx(v: __m256) -> f32 {
-        let hi = _mm256_extractf128_ps(v, 1);
-        let lo = _mm256_castps256_ps128(v);
-        let s4 = _mm_add_ps(lo, hi);
-        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-        let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 0x55));
-        _mm_cvtss_f32(s1)
-    }
-
-    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
     unsafe fn hsum_ps_f64_avx(v: __m256) -> f64 {
         let lo_pd = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
         let hi_pd = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
@@ -655,7 +448,8 @@ mod avx2 {
         _mm_cvtsd_f64(s1)
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
     unsafe fn hmin_ps_avx(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps(v, 1);
         let lo = _mm256_castps256_ps128(v);
@@ -665,7 +459,8 @@ mod avx2 {
         _mm_cvtss_f32(m1)
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
     unsafe fn hmax_ps_avx(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps(v, 1);
         let lo = _mm256_castps256_ps128(v);
@@ -777,224 +572,14 @@ mod avx2 {
         _mm256_and_ps(_mm256_mul_ps(p, pow2), valid)
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn score_blocks_caliper_avx2_inner(
-        blocks: &[GridCellBlock8],
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        v_max_d2: __m256,
-        v_huber_sq: __m256,
-        v_half_inv_sp2: __m256,
-        v_inv_sp: __m256,
-        v_inv_sw: __m256,
-        v_huber_delta: __m256,
-        v_half_huber: __m256,
-        v_half: __m256,
-        v_zero: __m256,
-        v_abs_mask: __m256,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = _mm256_set1_ps(wx);
-        let v_wy = _mm256_set1_ps(wy);
-        let v_obs_cal = _mm256_set1_ps(obs_cal);
-
-        let mut best_nll = best.0;
-        let mut best_row = best.1;
-        let mut best_d2 = best.2;
-
-        for blk in blocks {
-            // SAFETY: `blk.xs`, `blk.ys`, `blk.cals` are `[f32; 8]` (32 bytes); unaligned loads are always valid.
-            let vx = _mm256_loadu_ps(blk.xs.as_ptr());
-            let vy = _mm256_loadu_ps(blk.ys.as_ptr());
-            let dx = _mm256_sub_ps(v_wx, vx);
-            let dy = _mm256_sub_ps(v_wy, vy);
-            let v_d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-
-            let in_range = _mm256_cmp_ps(v_d2, v_max_d2, _CMP_LE_OQ);
-            if _mm256_movemask_ps(in_range) == 0 {
-                continue;
-            }
-
-            let quad = _mm256_mul_ps(v_d2, v_half_inv_sp2);
-            let gt_huber = _mm256_cmp_ps(v_d2, v_huber_sq, _CMP_GT_OQ);
-            let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(in_range, gt_huber)) != 0 {
-                let dist = _mm256_sqrt_ps(v_d2);
-                let lin = _mm256_mul_ps(
-                    v_huber_delta,
-                    _mm256_fmsub_ps(dist, v_inv_sp, v_half_huber),
-                );
-                _mm256_blendv_ps(quad, lin, gt_huber)
-            } else {
-                quad
-            };
-
-            let v_cal = _mm256_loadu_ps(blk.cals.as_ptr());
-            let has_prior = _mm256_cmp_ps(v_cal, v_zero, _CMP_GT_OQ);
-            let ar = _mm256_mul_ps(
-                _mm256_and_ps(_mm256_sub_ps(v_obs_cal, v_cal), v_abs_mask),
-                v_inv_sw,
-            );
-            let w_quad = _mm256_mul_ps(v_half, _mm256_mul_ps(ar, ar));
-            let w_lin = _mm256_mul_ps(v_huber_delta, _mm256_sub_ps(ar, v_half_huber));
-            let w_gt = _mm256_cmp_ps(ar, v_huber_delta, _CMP_GT_OQ);
-            let w_huber = _mm256_blendv_ps(w_quad, w_lin, w_gt);
-            let nll_w = _mm256_blendv_ps(v_half, w_huber, has_prior);
-
-            let v_best = _mm256_set1_ps(best_nll);
-            let v_nll = _mm256_blendv_ps(v_best, _mm256_add_ps(nll_pos, nll_w), in_range);
-            let block_min = hmin_ps_avx(v_nll);
-            if block_min < best_nll {
-                let eq_mask =
-                    _mm256_movemask_ps(_mm256_cmp_ps(v_nll, _mm256_set1_ps(block_min), _CMP_EQ_OQ))
-                        as u32;
-                let lane = eq_mask.trailing_zeros() as usize;
-                if lane < 8 {
-                    let mut d2_arr = [0.0_f32; 8];
-                    _mm256_storeu_ps(d2_arr.as_mut_ptr(), v_d2);
-                    best_nll = block_min;
-                    best_row = blk.row_ids[lane];
-                    best_d2 = d2_arr[lane];
-                }
-            }
-        }
-
-        *best = (best_nll, best_row, best_d2);
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn score_blocks_pos_only_avx2_inner(
-        blocks: &[GridCellBlock8],
-        wx: f32,
-        wy: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = _mm256_set1_ps(wx);
-        let v_wy = _mm256_set1_ps(wy);
-        let mut best_local_d2 = best.2;
-        let mut found_row = best.1;
-
-        for blk in blocks {
-            // SAFETY: `blk.xs` and `blk.ys` are `[f32; 8]`; unaligned loads are always valid.
-            let dx = _mm256_sub_ps(v_wx, _mm256_loadu_ps(blk.xs.as_ptr()));
-            let dy = _mm256_sub_ps(v_wy, _mm256_loadu_ps(blk.ys.as_ptr()));
-            let v_d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-            let block_min_d2 = hmin_ps_avx(v_d2);
-            if block_min_d2 < best_local_d2 {
-                let eq_mask = _mm256_movemask_ps(_mm256_cmp_ps(
-                    v_d2,
-                    _mm256_set1_ps(block_min_d2),
-                    _CMP_EQ_OQ,
-                )) as u32;
-                let lane = eq_mask.trailing_zeros() as usize;
-                if lane < 8 {
-                    best_local_d2 = block_min_d2;
-                    found_row = blk.row_ids[lane];
-                }
-            }
-        }
-
-        if found_row != best.1 || best_local_d2 < best.2 {
-            let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
-                0.5 * best_local_d2 * mp.inv_sigma_pos2
-            } else {
-                HUBER_DELTA_F32
-                    * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
-            };
-            if nll_pos < best.0 {
-                *best = (nll_pos, found_row, best_local_d2);
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn score_one_block_caliper_avx2(
-        blk: &GridCellBlock8,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        v_max_d2: __m256,
-        v_huber_sq: __m256,
-        v_half_inv_sp2: __m256,
-        v_inv_sp: __m256,
-        v_inv_sw: __m256,
-        v_huber_delta: __m256,
-        v_half_huber: __m256,
-        v_half: __m256,
-        v_zero: __m256,
-        v_abs_mask: __m256,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = _mm256_set1_ps(wx);
-        let v_wy = _mm256_set1_ps(wy);
-        // SAFETY: `blk.xs`, `blk.ys`, `blk.cals` are `[f32; 8]` (32 bytes); unaligned loads are always valid.
-        let dx = _mm256_sub_ps(v_wx, _mm256_loadu_ps(blk.xs.as_ptr()));
-        let dy = _mm256_sub_ps(v_wy, _mm256_loadu_ps(blk.ys.as_ptr()));
-        let v_d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-
-        let in_range = _mm256_cmp_ps(v_d2, v_max_d2, _CMP_LE_OQ);
-        if _mm256_movemask_ps(in_range) == 0 {
-            return;
-        }
-
-        let quad = _mm256_mul_ps(v_d2, v_half_inv_sp2);
-        let gt_huber = _mm256_cmp_ps(v_d2, v_huber_sq, _CMP_GT_OQ);
-        let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(in_range, gt_huber)) != 0 {
-            let dist = _mm256_sqrt_ps(v_d2);
-            let lin = _mm256_mul_ps(
-                v_huber_delta,
-                _mm256_fmsub_ps(dist, v_inv_sp, v_half_huber),
-            );
-            _mm256_blendv_ps(quad, lin, gt_huber)
-        } else {
-            quad
-        };
-
-        let v_cal = _mm256_loadu_ps(blk.cals.as_ptr());
-        let has_prior = _mm256_cmp_ps(v_cal, v_zero, _CMP_GT_OQ);
-        let ar = _mm256_mul_ps(
-            _mm256_and_ps(_mm256_sub_ps(_mm256_set1_ps(obs_cal), v_cal), v_abs_mask),
-            v_inv_sw,
-        );
-        let w_quad = _mm256_mul_ps(v_half, _mm256_mul_ps(ar, ar));
-        let w_lin = _mm256_mul_ps(v_huber_delta, _mm256_sub_ps(ar, v_half_huber));
-        let w_huber = _mm256_blendv_ps(w_quad, w_lin, _mm256_cmp_ps(ar, v_huber_delta, _CMP_GT_OQ));
-        let nll_w = _mm256_blendv_ps(v_half, w_huber, has_prior);
-
-        let best_nll = best.0;
-        let v_nll = _mm256_blendv_ps(
-            _mm256_set1_ps(best_nll),
-            _mm256_add_ps(nll_pos, nll_w),
-            in_range,
-        );
-        let block_min = hmin_ps_avx(v_nll);
-        if block_min < best_nll {
-            let eq_mask =
-                _mm256_movemask_ps(_mm256_cmp_ps(v_nll, _mm256_set1_ps(block_min), _CMP_EQ_OQ))
-                    as u32;
-            let lane = eq_mask.trailing_zeros() as usize;
-            if lane < 8 {
-                let mut d2_arr = [0.0_f32; 8];
-                _mm256_storeu_ps(d2_arr.as_mut_ptr(), v_d2);
-                *best = (block_min, blk.row_ids[lane], d2_arr[lane]);
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn fast_cell_coord_avx2(v: f32) -> u32 {
-        let ss = _mm_set_ss(v);
-        let fl = _mm_round_ss(ss, ss, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
-        _mm_cvttss_si32(fl) as u32
-    }
-
+    /// 8-particle-parallel AVX2+FMA dilated-grid observation likelihood + 2-row tracker.
+    ///
+    /// Evaluates 8 particles simultaneously across all observations on compact 16-byte `GridSlot`s:
+    /// - Vectorizes `(wx, wy)` world transforms and `(cx, cy)` cell lookups across 8 particles.
+    /// - Loops over only the unique cells hit by the 8-particle chunk (1 iteration when converged).
+    /// - Hoists caliper Huber NLL to a single scalar per `(obs, slot)` broadcast to all 8 lanes.
+    /// - Keeps `v_ll` and 2-row tracking accumulators in YMM registers across all observations.
+    ///
     /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments)]
@@ -1007,8 +592,8 @@ mod avx2 {
         nx: u32,
         ny: u32,
         inv_cell_m: f32,
-        cells: &[CellSpan],
-        blocks: &[GridCellBlock8],
+        offsets: &[u32],
+        slots: &[GridSlot],
         mp: &MatchParams,
         step_ll: &mut [f32],
         particle_row: &mut [u32],
@@ -1023,212 +608,356 @@ mod avx2 {
         assert_eq!(particle_row.len(), n);
         assert_eq!(particle_matches.len(), n);
         assert_eq!(particle_d2_sum.len(), n);
-        assert!(cells.len() >= (nx as usize).saturating_mul(ny as usize));
+        assert!(offsets.len() > (nx as usize).saturating_mul(ny as usize));
 
-        let nx_usize = nx as usize;
+        let v_inv_cell = _mm256_set1_ps(inv_cell_m);
+        let v_nx = _mm256_set1_epi32(nx as i32);
+        let v_ny = _mm256_set1_epi32(ny as i32);
+        let v_ineg1 = _mm256_set1_epi32(-1);
+        let v_izero = _mm256_setzero_si256();
+        let v_ino_row = _mm256_set1_epi32(NO_ROW as i32);
+        let v_zero = _mm256_setzero_ps();
+        let v_outlier_floor = _mm256_set1_ps(mp.outlier_nll_floor);
         let v_max_d2 = _mm256_set1_ps(mp.max_dist_sq);
         let v_huber_sq = _mm256_set1_ps(mp.huber_pos_sq);
         let v_half_inv_sp2 = _mm256_set1_ps(0.5 * mp.inv_sigma_pos2);
         let v_inv_sp = _mm256_set1_ps(mp.inv_sigma_pos);
-        let v_inv_sw = _mm256_set1_ps(mp.inv_sigma_width);
         let v_huber_delta = _mm256_set1_ps(HUBER_DELTA_F32);
         let v_half_huber = _mm256_set1_ps(HALF_HUBER_DELTA_F32);
-        let v_half = _mm256_set1_ps(0.5_f32);
-        let v_zero = _mm256_setzero_ps();
-        let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF_u32 as i32));
 
-        let all_cal = obs_slice.iter().all(|o| o.has_caliper);
-        let no_cal = !all_cal && obs_slice.iter().all(|o| !o.has_caliper);
+        let mut v_min_ll = _mm256_set1_ps(f32::INFINITY);
+        let mut v_max_ll = _mm256_set1_ps(f32::NEG_INFINITY);
 
-        let mut min_ll = f32::INFINITY;
-        let mut max_ll = f32::NEG_INFINITY;
+        let chunks = n / 8;
+        for blk in 0..chunks {
+            let base = blk * 8;
+            // SAFETY: `base + 8 <= n`, all particle slices asserted to have length `n`.
+            let v_px = _mm256_loadu_ps(px_rel.as_ptr().add(base));
+            let v_py = _mm256_loadu_ps(py_rel.as_ptr().add(base));
+            let v_c = _mm256_loadu_ps(cos_f32.as_ptr().add(base));
+            let v_s = _mm256_loadu_ps(sin_f32.as_ptr().add(base));
 
-        for i in 0..n {
-            let px = px_rel[i];
-            let py = py_rel[i];
-            let c = cos_f32[i];
-            let s = sin_f32[i];
-
-            let mut ll = 0.0_f32;
-            let mut total_matches: u16 = 0;
-            let mut r0 = NO_ROW;
-            let mut c0: u16 = 0;
-            let mut d0 = 0.0_f32;
-            let mut r1 = NO_ROW;
-            let mut c1: u16 = 0;
-            let mut d1 = 0.0_f32;
-            let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
-            let mut extra_len = 0usize;
+            let mut v_ll = v_zero;
+            let mut v_matches = v_izero;
+            let mut v_r0 = v_ino_row;
+            let mut v_c0 = v_izero;
+            let mut v_d0 = v_zero;
+            let mut v_r1 = v_ino_row;
+            let mut v_c1 = v_izero;
+            let mut v_d1 = v_zero;
+            let mut extra_rows: [[(u32, u16, f32); 2]; 8] = [[(NO_ROW, 0, 0.0); 2]; 8];
+            let mut extra_len = [0usize; 8];
+            let mut any_extra = false;
 
             for obs in obs_slice {
-                let wx = px + c * obs.x_m - s * obs.y_m;
-                let wy = py + s * obs.x_m + c * obs.y_m;
-                let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+                let v_ox = _mm256_set1_ps(obs.x_m);
+                let v_oy = _mm256_set1_ps(obs.y_m);
+                let v_wx = _mm256_fmadd_ps(v_c, v_ox, _mm256_fnmadd_ps(v_s, v_oy, v_px));
+                let v_wy = _mm256_fmadd_ps(v_s, v_ox, _mm256_fmadd_ps(v_c, v_oy, v_py));
 
-                let cx = fast_cell_coord_avx2(wx * inv_cell_m);
-                let cy = fast_cell_coord_avx2(wy * inv_cell_m);
-                if cx < nx && cy < ny {
-                    let span = cells[(cy as usize) * nx_usize + (cx as usize)];
-                    if span.slot_count > 0 {
-                        let b_start = span.block_start as usize;
-                        if all_cal || (!no_cal && obs.has_caliper) {
-                            if span.slot_count <= 8 {
-                                score_one_block_caliper_avx2(
-                                    &blocks[b_start],
-                                    wx,
-                                    wy,
-                                    obs.caliper_m,
-                                    v_max_d2,
-                                    v_huber_sq,
-                                    v_half_inv_sp2,
-                                    v_inv_sp,
-                                    v_inv_sw,
-                                    v_huber_delta,
-                                    v_half_huber,
-                                    v_half,
-                                    v_zero,
-                                    v_abs_mask,
-                                    &mut best,
+                let v_cx = _mm256_cvttps_epi32(_mm256_floor_ps(_mm256_mul_ps(v_wx, v_inv_cell)));
+                let v_cy = _mm256_cvttps_epi32(_mm256_floor_ps(_mm256_mul_ps(v_wy, v_inv_cell)));
+                let cx_ok = _mm256_and_si256(
+                    _mm256_cmpgt_epi32(v_cx, v_ineg1),
+                    _mm256_cmpgt_epi32(v_nx, v_cx),
+                );
+                let cy_ok = _mm256_and_si256(
+                    _mm256_cmpgt_epi32(v_cy, v_ineg1),
+                    _mm256_cmpgt_epi32(v_ny, v_cy),
+                );
+                let in_bounds = _mm256_and_si256(cx_ok, cy_ok);
+                let valid_bits = _mm256_movemask_ps(_mm256_castsi256_ps(in_bounds)) as u32;
+
+                let mut v_best_nll = v_outlier_floor;
+                let mut v_best_row = v_ino_row;
+                let mut v_best_d2 = v_max_d2;
+
+                if valid_bits != 0 {
+                    let v_cid = _mm256_blendv_epi8(
+                        v_ineg1,
+                        _mm256_add_epi32(_mm256_mullo_epi32(v_cy, v_nx), v_cx),
+                        in_bounds,
+                    );
+                    let mut cid_arr = [0i32; 8];
+                    _mm256_storeu_si256(cid_arr.as_mut_ptr().cast(), v_cid);
+                    let mut done_mask = (!valid_bits) & 0xFF;
+
+                    while done_mask != 0xFF {
+                        let first = (!done_mask).trailing_zeros() as usize;
+                        let cid = cid_arr[first];
+                        let lane_mask_i = _mm256_cmpeq_epi32(v_cid, _mm256_set1_epi32(cid));
+                        let lane_mask_f = _mm256_castsi256_ps(lane_mask_i);
+                        done_mask |= _mm256_movemask_ps(lane_mask_f) as u32;
+
+                        let cell_idx = cid as usize;
+                        let start = offsets[cell_idx] as usize;
+                        let end = offsets[cell_idx + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+
+                        if obs.has_caliper {
+                            for slot in &slots[start..end] {
+                                let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
+                                let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
+                                let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
+                                let active = _mm256_and_ps(
+                                    lane_mask_f,
+                                    _mm256_cmp_ps(d2, v_max_d2, _CMP_LE_OQ),
                                 );
-                            } else {
-                                let b_count = (span.slot_count as usize).div_ceil(8);
-                                score_blocks_caliper_avx2_inner(
-                                    &blocks[b_start..b_start + b_count],
-                                    wx,
-                                    wy,
-                                    obs.caliper_m,
-                                    v_max_d2,
-                                    v_huber_sq,
-                                    v_half_inv_sp2,
-                                    v_inv_sp,
-                                    v_inv_sw,
-                                    v_huber_delta,
-                                    v_half_huber,
-                                    v_half,
-                                    v_zero,
-                                    v_abs_mask,
-                                    &mut best,
+                                if _mm256_movemask_ps(active) == 0 {
+                                    continue;
+                                }
+                                // Caliper residual depends only on (obs, slot), NOT on particle pose!
+                                let nll_w = if slot.prior_caliper_m > 0.0 {
+                                    huber_nll_f32(
+                                        (obs.caliper_m - slot.prior_caliper_m) * mp.inv_sigma_width,
+                                    )
+                                } else {
+                                    0.5
+                                };
+                                let quad = _mm256_mul_ps(d2, v_half_inv_sp2);
+                                let gt_huber = _mm256_cmp_ps(d2, v_huber_sq, _CMP_GT_OQ);
+                                let nll_pos =
+                                    if _mm256_movemask_ps(_mm256_and_ps(active, gt_huber)) != 0 {
+                                        let lin = _mm256_mul_ps(
+                                            v_huber_delta,
+                                            _mm256_fmsub_ps(
+                                                _mm256_sqrt_ps(d2),
+                                                v_inv_sp,
+                                                v_half_huber,
+                                            ),
+                                        );
+                                        _mm256_blendv_ps(quad, lin, gt_huber)
+                                    } else {
+                                        quad
+                                    };
+                                let nll = _mm256_add_ps(nll_pos, _mm256_set1_ps(nll_w));
+                                let better = _mm256_and_ps(
+                                    active,
+                                    _mm256_cmp_ps(nll, v_best_nll, _CMP_LT_OQ),
                                 );
+                                if _mm256_movemask_ps(better) != 0 {
+                                    v_best_nll = _mm256_blendv_ps(v_best_nll, nll, better);
+                                    v_best_d2 = _mm256_blendv_ps(v_best_d2, d2, better);
+                                    v_best_row = _mm256_blendv_epi8(
+                                        v_best_row,
+                                        _mm256_set1_epi32(slot.row_id as i32),
+                                        _mm256_castps_si256(better),
+                                    );
+                                }
                             }
                         } else {
-                            let b_count = (span.slot_count as usize).div_ceil(8);
-                            score_blocks_pos_only_avx2_inner(
-                                &blocks[b_start..b_start + b_count],
-                                wx,
-                                wy,
-                                mp,
-                                &mut best,
-                            );
-                        }
-                    }
-                }
-
-                ll -= obs.conf_weight * best.0;
-                let matched_row = best.1;
-                if matched_row != NO_ROW {
-                    let d2 = best.2;
-                    total_matches = total_matches.saturating_add(1);
-                    if r0 == matched_row {
-                        c0 = c0.saturating_add(1);
-                        d0 += d2;
-                    } else if r0 == NO_ROW {
-                        r0 = matched_row;
-                        c0 = 1;
-                        d0 = d2;
-                    } else if r1 == matched_row {
-                        c1 = c1.saturating_add(1);
-                        d1 += d2;
-                    } else if r1 == NO_ROW {
-                        r1 = matched_row;
-                        c1 = 1;
-                        d1 = d2;
-                    } else {
-                        let mut found = false;
-                        for entry in &mut extra_rows[..extra_len] {
-                            if entry.0 == matched_row {
-                                entry.1 = entry.1.saturating_add(1);
-                                entry.2 += d2;
-                                found = true;
-                                break;
+                            let mut cell_d2 = v_best_d2;
+                            let mut cell_row = v_best_row;
+                            let mut any_hit = false;
+                            for slot in &slots[start..end] {
+                                let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
+                                let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
+                                let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
+                                let better = _mm256_and_ps(
+                                    lane_mask_f,
+                                    _mm256_cmp_ps(d2, cell_d2, _CMP_LT_OQ),
+                                );
+                                if _mm256_movemask_ps(better) != 0 {
+                                    any_hit = true;
+                                    cell_d2 = _mm256_blendv_ps(cell_d2, d2, better);
+                                    cell_row = _mm256_blendv_epi8(
+                                        cell_row,
+                                        _mm256_set1_epi32(slot.row_id as i32),
+                                        _mm256_castps_si256(better),
+                                    );
+                                }
+                            }
+                            if any_hit {
+                                let quad = _mm256_mul_ps(cell_d2, v_half_inv_sp2);
+                                let gt_huber = _mm256_cmp_ps(cell_d2, v_huber_sq, _CMP_GT_OQ);
+                                let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(
+                                    lane_mask_f,
+                                    gt_huber,
+                                )) != 0
+                                {
+                                    let lin = _mm256_mul_ps(
+                                        v_huber_delta,
+                                        _mm256_fmsub_ps(
+                                            _mm256_sqrt_ps(cell_d2),
+                                            v_inv_sp,
+                                            v_half_huber,
+                                        ),
+                                    );
+                                    _mm256_blendv_ps(quad, lin, gt_huber)
+                                } else {
+                                    quad
+                                };
+                                let better = _mm256_and_ps(
+                                    lane_mask_f,
+                                    _mm256_cmp_ps(nll_pos, v_best_nll, _CMP_LT_OQ),
+                                );
+                                if _mm256_movemask_ps(better) != 0 {
+                                    v_best_nll = _mm256_blendv_ps(v_best_nll, nll_pos, better);
+                                    v_best_d2 = _mm256_blendv_ps(v_best_d2, cell_d2, better);
+                                    v_best_row = _mm256_blendv_epi8(
+                                        v_best_row,
+                                        cell_row,
+                                        _mm256_castps_si256(better),
+                                    );
+                                }
                             }
                         }
-                        if !found && extra_len < extra_rows.len() {
-                            extra_rows[extra_len] = (matched_row, 1, d2);
-                            extra_len += 1;
+                    }
+                }
+
+                v_ll = _mm256_fnmadd_ps(_mm256_set1_ps(obs.conf_weight), v_best_nll, v_ll);
+
+                let matched_i =
+                    _mm256_andnot_si256(_mm256_cmpeq_epi32(v_best_row, v_ino_row), v_ineg1);
+                if _mm256_movemask_epi8(matched_i) != 0 {
+                    v_matches = _mm256_sub_epi32(v_matches, matched_i);
+                    let eq_r0 = _mm256_and_si256(matched_i, _mm256_cmpeq_epi32(v_best_row, v_r0));
+                    let set_r0 = _mm256_and_si256(matched_i, _mm256_cmpeq_epi32(v_r0, v_ino_row));
+                    let hit_r0 = _mm256_or_si256(eq_r0, set_r0);
+                    v_r0 = _mm256_blendv_epi8(v_r0, v_best_row, set_r0);
+                    v_c0 = _mm256_sub_epi32(v_c0, hit_r0);
+                    v_d0 = _mm256_add_ps(
+                        v_d0,
+                        _mm256_and_ps(_mm256_castsi256_ps(hit_r0), v_best_d2),
+                    );
+
+                    let rem1 = _mm256_andnot_si256(hit_r0, matched_i);
+                    if _mm256_movemask_epi8(rem1) != 0 {
+                        let eq_r1 = _mm256_and_si256(rem1, _mm256_cmpeq_epi32(v_best_row, v_r1));
+                        let set_r1 = _mm256_and_si256(rem1, _mm256_cmpeq_epi32(v_r1, v_ino_row));
+                        let hit_r1 = _mm256_or_si256(eq_r1, set_r1);
+                        v_r1 = _mm256_blendv_epi8(v_r1, v_best_row, set_r1);
+                        v_c1 = _mm256_sub_epi32(v_c1, hit_r1);
+                        v_d1 = _mm256_add_ps(
+                            v_d1,
+                            _mm256_and_ps(_mm256_castsi256_ps(hit_r1), v_best_d2),
+                        );
+
+                        let rem2 = _mm256_andnot_si256(hit_r1, rem1);
+                        let mut rem2_bits = _mm256_movemask_ps(_mm256_castsi256_ps(rem2)) as u32;
+                        if rem2_bits != 0 {
+                            any_extra = true;
+                            let mut row_arr = [0u32; 8];
+                            let mut d2_arr = [0.0_f32; 8];
+                            _mm256_storeu_si256(row_arr.as_mut_ptr().cast(), v_best_row);
+                            _mm256_storeu_ps(d2_arr.as_mut_ptr(), v_best_d2);
+                            while rem2_bits != 0 {
+                                let k = rem2_bits.trailing_zeros() as usize;
+                                rem2_bits &= rem2_bits - 1;
+                                let rid = row_arr[k];
+                                let d2 = d2_arr[k];
+                                let elen = &mut extra_len[k];
+                                let mut found = false;
+                                for entry in &mut extra_rows[k][..*elen] {
+                                    if entry.0 == rid {
+                                        entry.1 = entry.1.saturating_add(1);
+                                        entry.2 += d2;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if !found && *elen < 2 {
+                                    extra_rows[k][*elen] = (rid, 1, d2);
+                                    *elen += 1;
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            let (dom_row, dom_count, dom_d2) =
-                resolve_dominant_row(r0, c0, d0, r1, c1, d1, &extra_rows[..extra_len]);
-            step_ll[i] = ll;
-            particle_row[i] = dom_row;
-            particle_matches[i] = total_matches;
-            particle_d2_sum[i] = if dom_count > 0 {
-                dom_d2 / (dom_count as f32)
-            } else {
-                mp.max_dist_sq
-            };
-            if ll < min_ll {
-                min_ll = ll;
+            // SAFETY: `base + 8 <= n`.
+            _mm256_storeu_ps(step_ll.as_mut_ptr().add(base), v_ll);
+            v_min_ll = _mm256_min_ps(v_min_ll, v_ll);
+            v_max_ll = _mm256_max_ps(v_max_ll, v_ll);
+
+            let mut m_arr = [0i32; 8];
+            _mm256_storeu_si256(m_arr.as_mut_ptr().cast(), v_matches);
+            for k in 0..8 {
+                particle_matches[base + k] = m_arr[k].min(u16::MAX as i32) as u16;
             }
-            if ll > max_ll {
-                max_ll = ll;
+
+            if !any_extra && _mm256_movemask_epi8(_mm256_cmpeq_epi32(v_r1, v_ino_row)) == -1 {
+                // Fast path: all 8 particles matched at most 1 row (`r0`).
+                _mm256_storeu_si256(particle_row.as_mut_ptr().add(base).cast(), v_r0);
+                let has_c0 = _mm256_castsi256_ps(_mm256_cmpgt_epi32(v_c0, v_izero));
+                let safe_c0 = _mm256_max_ps(_mm256_cvtepi32_ps(v_c0), _mm256_set1_ps(1.0_f32));
+                let d2_mean = _mm256_blendv_ps(v_max_d2, _mm256_div_ps(v_d0, safe_c0), has_c0);
+                _mm256_storeu_ps(particle_d2_sum.as_mut_ptr().add(base), d2_mean);
+            } else {
+                let mut r0_a = [0u32; 8];
+                let mut c0_a = [0i32; 8];
+                let mut d0_a = [0.0_f32; 8];
+                let mut r1_a = [0u32; 8];
+                let mut c1_a = [0i32; 8];
+                let mut d1_a = [0.0_f32; 8];
+                _mm256_storeu_si256(r0_a.as_mut_ptr().cast(), v_r0);
+                _mm256_storeu_si256(c0_a.as_mut_ptr().cast(), v_c0);
+                _mm256_storeu_ps(d0_a.as_mut_ptr(), v_d0);
+                _mm256_storeu_si256(r1_a.as_mut_ptr().cast(), v_r1);
+                _mm256_storeu_si256(c1_a.as_mut_ptr().cast(), v_c1);
+                _mm256_storeu_ps(d1_a.as_mut_ptr(), v_d1);
+                for k in 0..8 {
+                    let (dom_row, dom_count, dom_d2) = resolve_dominant_row(
+                        r0_a[k],
+                        c0_a[k].min(u16::MAX as i32) as u16,
+                        d0_a[k],
+                        r1_a[k],
+                        c1_a[k].min(u16::MAX as i32) as u16,
+                        d1_a[k],
+                        &extra_rows[k][..extra_len[k]],
+                    );
+                    particle_row[base + k] = dom_row;
+                    particle_d2_sum[base + k] = if dom_count > 0 {
+                        dom_d2 / (dom_count as f32)
+                    } else {
+                        mp.max_dist_sq
+                    };
+                }
+            }
+        }
+
+        let mut min_ll = if chunks > 0 {
+            hmin_ps_avx(v_min_ll)
+        } else {
+            f32::INFINITY
+        };
+        let mut max_ll = if chunks > 0 {
+            hmax_ps_avx(v_max_ll)
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        let rem = chunks * 8;
+        if rem < n {
+            let (t_min, t_max) = eval_particles_dilated_scalar(
+                &px_rel[rem..],
+                &py_rel[rem..],
+                &cos_f32[rem..],
+                &sin_f32[rem..],
+                obs_slice,
+                nx,
+                ny,
+                inv_cell_m,
+                offsets,
+                slots,
+                mp,
+                &mut step_ll[rem..],
+                &mut particle_row[rem..],
+                &mut particle_matches[rem..],
+                &mut particle_d2_sum[rem..],
+            );
+            if t_min < min_ll {
+                min_ll = t_min;
+            }
+            if t_max > max_ll {
+                max_ll = t_max;
             }
         }
 
         (min_ll, max_ll)
-    }
-
-    /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
-    #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn eval_blocks_single_obs_avx2(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        has_cal: bool,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        if blocks.is_empty() || slot_count == 0 {
-            return;
-        }
-        if has_cal {
-            let v_max_d2 = _mm256_set1_ps(mp.max_dist_sq);
-            let v_huber_sq = _mm256_set1_ps(mp.huber_pos_sq);
-            let v_half_inv_sp2 = _mm256_set1_ps(0.5 * mp.inv_sigma_pos2);
-            let v_inv_sp = _mm256_set1_ps(mp.inv_sigma_pos);
-            let v_inv_sw = _mm256_set1_ps(mp.inv_sigma_width);
-            let v_huber_delta = _mm256_set1_ps(HUBER_DELTA_F32);
-            let v_half_huber = _mm256_set1_ps(HALF_HUBER_DELTA_F32);
-            let v_half = _mm256_set1_ps(0.5_f32);
-            let v_zero = _mm256_setzero_ps();
-            let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF_u32 as i32));
-            score_blocks_caliper_avx2_inner(
-                blocks,
-                wx,
-                wy,
-                obs_cal,
-                v_max_d2,
-                v_huber_sq,
-                v_half_inv_sp2,
-                v_inv_sp,
-                v_inv_sw,
-                v_huber_delta,
-                v_half_huber,
-                v_half,
-                v_zero,
-                v_abs_mask,
-                best,
-            );
-        } else {
-            score_blocks_pos_only_avx2_inner(blocks, wx, wy, mp, best);
-        }
-        let _ = (eval_blocks_caliper_scalar, eval_blocks_pos_only_scalar);
     }
 
     /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
@@ -1286,8 +1015,11 @@ mod avx2 {
             let v_th_mid = _mm256_add_ps(v_th, v_h);
             let (v_sm, v_cm) = sincos_ps_avx2(v_th_mid);
             let v_th_new = wrap_angle_ps_avx2(_mm256_add_ps(v_th, v_dth));
-            let large_turn =
-                _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(v_h, v_abs_mask), v_small_lim, _CMP_GT_OQ));
+            let large_turn = _mm256_movemask_ps(_mm256_cmp_ps(
+                _mm256_and_ps(v_h, v_abs_mask),
+                v_small_lim,
+                _CMP_GT_OQ,
+            ));
             let (v_sn, v_cn) = if large_turn == 0 {
                 let h2 = _mm256_mul_ps(v_h, v_h);
                 let h3 = _mm256_mul_ps(h2, v_h);
@@ -1562,55 +1294,6 @@ mod avx2 {
 
     /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
     #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn project_affine_f64_avx2(
-        xs: &[f64],
-        ys: &[f64],
-        a_ux: f64,
-        a_uy: f64,
-        b_u: f64,
-        b_n: f64,
-        out_s: &mut [f64],
-        out_n: &mut [f64],
-    ) {
-        let n = xs.len();
-        assert_eq!(ys.len(), n);
-        assert_eq!(out_s.len(), n);
-        assert_eq!(out_n.len(), n);
-
-        let v_aux = _mm256_set1_pd(a_ux);
-        let v_auy = _mm256_set1_pd(a_uy);
-        let v_bu = _mm256_set1_pd(b_u);
-        let v_bn = _mm256_set1_pd(b_n);
-
-        let chunks = n / 4;
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= n`.
-            let vx = _mm256_loadu_pd(xs.as_ptr().add(base));
-            let vy = _mm256_loadu_pd(ys.as_ptr().add(base));
-            let vs = _mm256_fmadd_pd(v_aux, vx, _mm256_fmadd_pd(v_auy, vy, v_bu));
-            let vn = _mm256_fnmadd_pd(v_auy, vx, _mm256_fmadd_pd(v_aux, vy, v_bn));
-            _mm256_storeu_pd(out_s.as_mut_ptr().add(base), vs);
-            _mm256_storeu_pd(out_n.as_mut_ptr().add(base), vn);
-        }
-        let rem = chunks * 4;
-        if rem < n {
-            project_affine_f64_scalar(
-                &xs[rem..],
-                &ys[rem..],
-                a_ux,
-                a_uy,
-                b_u,
-                b_n,
-                &mut out_s[rem..],
-                &mut out_n[rem..],
-            );
-        }
-    }
-
-    /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
-    #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn count_line_inliers_avx2(
         s: &[f32],
         n: &[f32],
@@ -1646,144 +1329,6 @@ mod avx2 {
 
     /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
     #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn score_mlesac_residuals_avx2(
-        ds: &[f32],
-        dn: &[f32],
-        det_cal: &[f32],
-        slot_cal: &[f32],
-        inv_tol2: f32,
-        inv_max_n2: f32,
-        inv_cal_sigma: f32,
-        mut out_rew: Option<&mut [f32]>,
-    ) -> (f64, f64) {
-        let len = ds.len();
-        assert_eq!(dn.len(), len);
-        assert_eq!(det_cal.len(), len);
-        assert_eq!(slot_cal.len(), len);
-        if let Some(buf) = out_rew.as_deref() {
-            assert_eq!(buf.len(), len);
-        }
-
-        let v_inv_tol2 = _mm256_set1_ps(inv_tol2);
-        let v_inv_n2 = _mm256_set1_ps(inv_max_n2);
-        let v_inv_cal = _mm256_set1_ps(inv_cal_sigma);
-        let v_1_5 = _mm256_set1_ps(1.5_f32);
-        let v_2_5 = _mm256_set1_ps(2.5_f32);
-        let v_0_4 = _mm256_set1_ps(0.4_f32);
-        let v_0_35 = _mm256_set1_ps(0.35_f32);
-        let v_0_30 = _mm256_set1_ps(0.30_f32);
-        let v_1_0 = _mm256_set1_ps(1.0_f32);
-        let v_0_1 = _mm256_set1_ps(0.1_f32);
-        let v_zero = _mm256_setzero_ps();
-        let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF_u32 as i32));
-        let use_cal = inv_cal_sigma > 0.0;
-
-        let chunks = len / 8;
-        let mut v_mlesac = _mm256_setzero_ps();
-        let mut v_res = _mm256_setzero_ps();
-
-        for c in 0..chunks {
-            let base = c * 8;
-            // SAFETY: `base + 8 <= len`.
-            let v_ds = _mm256_loadu_ps(ds.as_ptr().add(base));
-            let v_dn = _mm256_loadu_ps(dn.as_ptr().add(base));
-            let v_ds2 = _mm256_mul_ps(v_ds, v_ds);
-            let v_dn2 = _mm256_mul_ps(v_dn, v_dn);
-            let v_err2 = _mm256_add_ps(v_ds2, v_dn2);
-            let g = _mm256_fmadd_ps(v_ds2, v_inv_tol2, _mm256_mul_ps(v_dn2, v_inv_n2));
-            let geom = _mm256_min_ps(g, v_1_5);
-
-            let cal_norm2 = if use_cal {
-                let v_dc = _mm256_loadu_ps(det_cal.as_ptr().add(base));
-                let v_sc = _mm256_loadu_ps(slot_cal.as_ptr().add(base));
-                let valid = _mm256_and_ps(
-                    _mm256_cmp_ps(v_dc, v_zero, _CMP_GT_OQ),
-                    _mm256_cmp_ps(v_sc, v_zero, _CMP_GT_OQ),
-                );
-                let diff = _mm256_mul_ps(
-                    _mm256_and_ps(_mm256_sub_ps(v_dc, v_sc), v_abs_mask),
-                    v_inv_cal,
-                );
-                let zn = _mm256_mul_ps(_mm256_min_ps(diff, v_2_5), v_0_4);
-                _mm256_and_ps(_mm256_mul_ps(zn, zn), valid)
-            } else {
-                v_zero
-            };
-
-            let r = _mm256_fnmadd_ps(v_0_30, cal_norm2, _mm256_fnmadd_ps(v_0_35, geom, v_1_0));
-            let rew = _mm256_max_ps(r, v_0_1);
-            if let Some(buf) = out_rew.as_deref_mut() {
-                _mm256_storeu_ps(buf.as_mut_ptr().add(base), rew);
-            }
-            v_mlesac = _mm256_add_ps(v_mlesac, rew);
-            v_res = _mm256_add_ps(v_res, v_err2);
-        }
-
-        let mut mlesac = hsum_ps_f64_avx(v_mlesac);
-        let mut res_sum = hsum_ps_f64_avx(v_res);
-
-        let rem = chunks * 8;
-        if rem < len {
-            let tail_buf = out_rew.map(|b| &mut b[rem..]);
-            let (tm, tr) = score_mlesac_residuals_scalar(
-                &ds[rem..],
-                &dn[rem..],
-                &det_cal[rem..],
-                &slot_cal[rem..],
-                inv_tol2,
-                inv_max_n2,
-                inv_cal_sigma,
-                tail_buf,
-            );
-            mlesac += tm;
-            res_sum += tr;
-        }
-
-        let _ = hsum_ps_avx;
-        (mlesac, res_sum)
-    }
-
-    /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
-    #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn normalize_segments_avx2(
-        dx: &[f64],
-        dy: &[f64],
-        out_len: &mut [f64],
-        out_tx: &mut [f64],
-        out_ty: &mut [f64],
-    ) {
-        let len = dx.len();
-        assert_eq!(dy.len(), len);
-        assert_eq!(out_len.len(), len);
-        assert_eq!(out_tx.len(), len);
-        assert_eq!(out_ty.len(), len);
-
-        let chunks = len / 4;
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let vdx = _mm256_loadu_pd(dx.as_ptr().add(base));
-            let vdy = _mm256_loadu_pd(dy.as_ptr().add(base));
-            let vd2 = _mm256_fmadd_pd(vdx, vdx, _mm256_mul_pd(vdy, vdy));
-            let vlen = _mm256_sqrt_pd(vd2);
-            let vtx = _mm256_div_pd(vdx, vlen);
-            let vty = _mm256_div_pd(vdy, vlen);
-            _mm256_storeu_pd(out_len.as_mut_ptr().add(base), vlen);
-            _mm256_storeu_pd(out_tx.as_mut_ptr().add(base), vtx);
-            _mm256_storeu_pd(out_ty.as_mut_ptr().add(base), vty);
-        }
-        for i in (chunks * 4)..len {
-            let d2 = dx[i] * dx[i] + dy[i] * dy[i];
-            let l = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2)));
-            out_len[i] = l;
-            out_tx[i] = dx[i] / l;
-            out_ty[i] = dy[i] / l;
-        }
-    }
-
-    /// SAFETY: Caller must guarantee AVX2 and FMA CPU features are available.
-    #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn sum_w2_avx2(weights: &[f32]) -> f64 {
         let len = weights.len();
         let chunks = len / 8;
@@ -1804,7 +1349,7 @@ mod avx2 {
 }
 
 // ---------------------------------------------------------------------------
-// x86_64 SSE4.1 kernels (4-wide f32, 2-wide f64)
+// x86_64 SSE4.1 kernels (4-particle-parallel f32, 2-wide f64)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(
@@ -1815,31 +1360,34 @@ mod sse41 {
     use core::arch::x86_64::*;
 
     use super::{
-        count_line_inliers_scalar, predict_particles_scalar, project_affine_f64_scalar,
-        resolve_dominant_row, score_mlesac_residuals_scalar,
+        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
+        resolve_dominant_row,
     };
-    use crate::math::{fast_exp_neg_f32, fast_sqrt_f32, wrap_angle_f32};
+    use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
-        CellSpan, GridCellBlock8, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
+        huber_nll_f32, GridSlot, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
         NO_ROW,
     };
     use crate::types::Particle;
 
-    #[inline(always)]
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
     unsafe fn hmin_ps_sse(v: __m128) -> f32 {
         let m2 = _mm_min_ps(v, _mm_movehl_ps(v, v));
         let m1 = _mm_min_ss(m2, _mm_shuffle_ps(m2, m2, 0x55));
         _mm_cvtss_f32(m1)
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
     unsafe fn hmax_ps_sse(v: __m128) -> f32 {
         let m2 = _mm_max_ps(v, _mm_movehl_ps(v, v));
         let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 0x55));
         _mm_cvtss_f32(m1)
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
     unsafe fn hsum_ps_f64_sse(v: __m128) -> f64 {
         let lo = _mm_cvtps_pd(v);
         let hi = _mm_cvtps_pd(_mm_movehl_ps(v, v));
@@ -1941,146 +1489,8 @@ mod sse41 {
         _mm_and_ps(_mm_mul_ps(p, _mm_castsi128_ps(exp_bits)), valid)
     }
 
-    #[target_feature(enable = "sse4.1")]
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn score_blocks_caliper_sse41_inner(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = _mm_set1_ps(wx);
-        let v_wy = _mm_set1_ps(wy);
-        let v_obs_cal = _mm_set1_ps(obs_cal);
-        let v_max_d2 = _mm_set1_ps(mp.max_dist_sq);
-        let v_huber_sq = _mm_set1_ps(mp.huber_pos_sq);
-        let v_half_inv_sp2 = _mm_set1_ps(0.5 * mp.inv_sigma_pos2);
-        let v_inv_sp = _mm_set1_ps(mp.inv_sigma_pos);
-        let v_inv_sw = _mm_set1_ps(mp.inv_sigma_width);
-        let v_huber_delta = _mm_set1_ps(HUBER_DELTA_F32);
-        let v_half_huber = _mm_set1_ps(HALF_HUBER_DELTA_F32);
-        let v_half = _mm_set1_ps(0.5_f32);
-        let v_zero = _mm_setzero_ps();
-        let v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFF_u32 as i32));
-
-        let mut best_nll = best.0;
-        let mut best_row = best.1;
-        let mut best_d2 = best.2;
-        let mut rem = slot_count;
-
-        for blk in blocks {
-            let halves = if rem > 4 { 2usize } else { 1usize };
-            rem = rem.saturating_sub(8);
-            for h in 0..halves {
-                let off = h * 4;
-                // SAFETY: `off` is 0 or 4 inside `[f32; 8]`.
-                let dx = _mm_sub_ps(v_wx, _mm_loadu_ps(blk.xs.as_ptr().add(off)));
-                let dy = _mm_sub_ps(v_wy, _mm_loadu_ps(blk.ys.as_ptr().add(off)));
-                let v_d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
-                let in_range = _mm_cmple_ps(v_d2, v_max_d2);
-                if _mm_movemask_ps(in_range) == 0 {
-                    continue;
-                }
-
-                let quad = _mm_mul_ps(v_d2, v_half_inv_sp2);
-                let gt_huber = _mm_cmpgt_ps(v_d2, v_huber_sq);
-                let nll_pos = if _mm_movemask_ps(_mm_and_ps(in_range, gt_huber)) != 0 {
-                    let lin = _mm_mul_ps(
-                        v_huber_delta,
-                        _mm_sub_ps(_mm_mul_ps(_mm_sqrt_ps(v_d2), v_inv_sp), v_half_huber),
-                    );
-                    _mm_blendv_ps(quad, lin, gt_huber)
-                } else {
-                    quad
-                };
-
-                let v_cal = _mm_loadu_ps(blk.cals.as_ptr().add(off));
-                let has_prior = _mm_cmpgt_ps(v_cal, v_zero);
-                let ar = _mm_mul_ps(
-                    _mm_and_ps(_mm_sub_ps(v_obs_cal, v_cal), v_abs_mask),
-                    v_inv_sw,
-                );
-                let w_quad = _mm_mul_ps(v_half, _mm_mul_ps(ar, ar));
-                let w_lin = _mm_mul_ps(v_huber_delta, _mm_sub_ps(ar, v_half_huber));
-                let w_huber = _mm_blendv_ps(w_quad, w_lin, _mm_cmpgt_ps(ar, v_huber_delta));
-                let nll_w = _mm_blendv_ps(v_half, w_huber, has_prior);
-
-                let v_best = _mm_set1_ps(best_nll);
-                let v_nll = _mm_blendv_ps(v_best, _mm_add_ps(nll_pos, nll_w), in_range);
-                let block_min = hmin_ps_sse(v_nll);
-                if block_min < best_nll {
-                    let eq_mask =
-                        _mm_movemask_ps(_mm_cmpeq_ps(v_nll, _mm_set1_ps(block_min))) as u32;
-                    let lane = eq_mask.trailing_zeros() as usize;
-                    if lane < 4 {
-                        let mut d2_arr = [0.0_f32; 4];
-                        _mm_storeu_ps(d2_arr.as_mut_ptr(), v_d2);
-                        best_nll = block_min;
-                        best_row = blk.row_ids[off + lane];
-                        best_d2 = d2_arr[lane];
-                    }
-                }
-            }
-        }
-
-        *best = (best_nll, best_row, best_d2);
-    }
-
-    #[target_feature(enable = "sse4.1")]
-    #[inline]
-    unsafe fn score_blocks_pos_only_sse41_inner(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = _mm_set1_ps(wx);
-        let v_wy = _mm_set1_ps(wy);
-        let mut best_local_d2 = best.2;
-        let mut found_row = best.1;
-        let mut rem = slot_count;
-
-        for blk in blocks {
-            let halves = if rem > 4 { 2usize } else { 1usize };
-            rem = rem.saturating_sub(8);
-            for h in 0..halves {
-                let off = h * 4;
-                // SAFETY: `off` is 0 or 4 inside `[f32; 8]`.
-                let dx = _mm_sub_ps(v_wx, _mm_loadu_ps(blk.xs.as_ptr().add(off)));
-                let dy = _mm_sub_ps(v_wy, _mm_loadu_ps(blk.ys.as_ptr().add(off)));
-                let v_d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
-                let block_min_d2 = hmin_ps_sse(v_d2);
-                if block_min_d2 < best_local_d2 {
-                    let eq_mask =
-                        _mm_movemask_ps(_mm_cmpeq_ps(v_d2, _mm_set1_ps(block_min_d2))) as u32;
-                    let lane = eq_mask.trailing_zeros() as usize;
-                    if lane < 4 {
-                        best_local_d2 = block_min_d2;
-                        found_row = blk.row_ids[off + lane];
-                    }
-                }
-            }
-        }
-
-        if found_row != best.1 || best_local_d2 < best.2 {
-            let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
-                0.5 * best_local_d2 * mp.inv_sigma_pos2
-            } else {
-                HUBER_DELTA_F32
-                    * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
-            };
-            if nll_pos < best.0 {
-                *best = (nll_pos, found_row, best_local_d2);
-            }
-        }
-    }
-
+    /// 4-particle-parallel SSE4.1 dilated-grid observation likelihood + 2-row tracker.
+    ///
     /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
     #[target_feature(enable = "sse4.1")]
     #[allow(clippy::too_many_arguments)]
@@ -2093,8 +1503,8 @@ mod sse41 {
         nx: u32,
         ny: u32,
         inv_cell_m: f32,
-        cells: &[CellSpan],
-        blocks: &[GridCellBlock8],
+        offsets: &[u32],
+        slots: &[GridSlot],
         mp: &MatchParams,
         step_ll: &mut [f32],
         particle_row: &mut [u32],
@@ -2109,146 +1519,319 @@ mod sse41 {
         assert_eq!(particle_row.len(), n);
         assert_eq!(particle_matches.len(), n);
         assert_eq!(particle_d2_sum.len(), n);
-        assert!(cells.len() >= (nx as usize).saturating_mul(ny as usize));
+        assert!(offsets.len() > (nx as usize).saturating_mul(ny as usize));
 
-        let nx_usize = nx as usize;
-        let mut min_ll = f32::INFINITY;
-        let mut max_ll = f32::NEG_INFINITY;
+        let v_inv_cell = _mm_set1_ps(inv_cell_m);
+        let v_nx = _mm_set1_epi32(nx as i32);
+        let v_ny = _mm_set1_epi32(ny as i32);
+        let v_ineg1 = _mm_set1_epi32(-1);
+        let v_izero = _mm_setzero_si128();
+        let v_ino_row = _mm_set1_epi32(NO_ROW as i32);
+        let v_zero = _mm_setzero_ps();
+        let v_outlier_floor = _mm_set1_ps(mp.outlier_nll_floor);
+        let v_max_d2 = _mm_set1_ps(mp.max_dist_sq);
+        let v_huber_sq = _mm_set1_ps(mp.huber_pos_sq);
+        let v_half_inv_sp2 = _mm_set1_ps(0.5 * mp.inv_sigma_pos2);
+        let v_inv_sp = _mm_set1_ps(mp.inv_sigma_pos);
+        let v_huber_delta = _mm_set1_ps(HUBER_DELTA_F32);
+        let v_half_huber = _mm_set1_ps(HALF_HUBER_DELTA_F32);
 
-        for i in 0..n {
-            let px = px_rel[i];
-            let py = py_rel[i];
-            let c = cos_f32[i];
-            let s = sin_f32[i];
+        let mut v_min_ll = _mm_set1_ps(f32::INFINITY);
+        let mut v_max_ll = _mm_set1_ps(f32::NEG_INFINITY);
 
-            let mut ll = 0.0_f32;
-            let mut total_matches: u16 = 0;
-            let mut r0 = NO_ROW;
-            let mut c0: u16 = 0;
-            let mut d0 = 0.0_f32;
-            let mut r1 = NO_ROW;
-            let mut c1: u16 = 0;
-            let mut d1 = 0.0_f32;
-            let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
-            let mut extra_len = 0usize;
+        let chunks = n / 4;
+        for blk in 0..chunks {
+            let base = blk * 4;
+            // SAFETY: `base + 4 <= n`.
+            let v_px = _mm_loadu_ps(px_rel.as_ptr().add(base));
+            let v_py = _mm_loadu_ps(py_rel.as_ptr().add(base));
+            let v_c = _mm_loadu_ps(cos_f32.as_ptr().add(base));
+            let v_s = _mm_loadu_ps(sin_f32.as_ptr().add(base));
+
+            let mut v_ll = v_zero;
+            let mut v_matches = v_izero;
+            let mut v_r0 = v_ino_row;
+            let mut v_c0 = v_izero;
+            let mut v_d0 = v_zero;
+            let mut v_r1 = v_ino_row;
+            let mut v_c1 = v_izero;
+            let mut v_d1 = v_zero;
+            let mut extra_rows: [[(u32, u16, f32); 2]; 4] = [[(NO_ROW, 0, 0.0); 2]; 4];
+            let mut extra_len = [0usize; 4];
+            let mut any_extra = false;
 
             for obs in obs_slice {
-                let wx = px + c * obs.x_m - s * obs.y_m;
-                let wy = py + s * obs.x_m + c * obs.y_m;
-                let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+                let v_ox = _mm_set1_ps(obs.x_m);
+                let v_oy = _mm_set1_ps(obs.y_m);
+                let v_wx = _mm_add_ps(v_px, _mm_sub_ps(_mm_mul_ps(v_c, v_ox), _mm_mul_ps(v_s, v_oy)));
+                let v_wy = _mm_add_ps(v_py, _mm_add_ps(_mm_mul_ps(v_s, v_ox), _mm_mul_ps(v_c, v_oy)));
 
-                if wx >= 0.0 && wy >= 0.0 {
-                    let cx = (wx * inv_cell_m) as u32;
-                    let cy = (wy * inv_cell_m) as u32;
-                    if cx < nx && cy < ny {
-                        let span = cells[(cy as usize) * nx_usize + (cx as usize)];
-                        if span.slot_count > 0 {
-                            let b_start = span.block_start as usize;
-                            let b_count = (span.slot_count as usize).div_ceil(8);
-                            let slice = &blocks[b_start..b_start + b_count];
-                            if obs.has_caliper {
-                                score_blocks_caliper_sse41_inner(
-                                    slice,
-                                    span.slot_count as usize,
-                                    wx,
-                                    wy,
-                                    obs.caliper_m,
-                                    mp,
-                                    &mut best,
-                                );
-                            } else {
-                                score_blocks_pos_only_sse41_inner(
-                                    slice,
-                                    span.slot_count as usize,
-                                    wx,
-                                    wy,
-                                    mp,
-                                    &mut best,
-                                );
+                let v_cx = _mm_cvttps_epi32(_mm_floor_ps(_mm_mul_ps(v_wx, v_inv_cell)));
+                let v_cy = _mm_cvttps_epi32(_mm_floor_ps(_mm_mul_ps(v_wy, v_inv_cell)));
+                let cx_ok = _mm_and_si128(_mm_cmpgt_epi32(v_cx, v_ineg1), _mm_cmpgt_epi32(v_nx, v_cx));
+                let cy_ok = _mm_and_si128(_mm_cmpgt_epi32(v_cy, v_ineg1), _mm_cmpgt_epi32(v_ny, v_cy));
+                let in_bounds = _mm_and_si128(cx_ok, cy_ok);
+                let valid_bits = _mm_movemask_ps(_mm_castsi128_ps(in_bounds)) as u32;
+
+                let mut v_best_nll = v_outlier_floor;
+                let mut v_best_row = v_ino_row;
+                let mut v_best_d2 = v_max_d2;
+
+                if valid_bits != 0 {
+                    let v_cid = _mm_blendv_epi8(
+                        v_ineg1,
+                        _mm_add_epi32(_mm_mullo_epi32(v_cy, v_nx), v_cx),
+                        in_bounds,
+                    );
+                    let mut cid_arr = [0i32; 4];
+                    _mm_storeu_si128(cid_arr.as_mut_ptr().cast(), v_cid);
+                    let mut done_mask = (!valid_bits) & 0xF;
+
+                    while done_mask != 0xF {
+                        let first = (!done_mask).trailing_zeros() as usize;
+                        let cid = cid_arr[first];
+                        let lane_mask_i = _mm_cmpeq_epi32(v_cid, _mm_set1_epi32(cid));
+                        let lane_mask_f = _mm_castsi128_ps(lane_mask_i);
+                        done_mask |= _mm_movemask_ps(lane_mask_f) as u32;
+
+                        let cell_idx = cid as usize;
+                        let start = offsets[cell_idx] as usize;
+                        let end = offsets[cell_idx + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+
+                        if obs.has_caliper {
+                            for slot in &slots[start..end] {
+                                let dx = _mm_sub_ps(v_wx, _mm_set1_ps(slot.x_rel));
+                                let dy = _mm_sub_ps(v_wy, _mm_set1_ps(slot.y_rel));
+                                let d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+                                let active = _mm_and_ps(lane_mask_f, _mm_cmple_ps(d2, v_max_d2));
+                                if _mm_movemask_ps(active) == 0 {
+                                    continue;
+                                }
+                                let nll_w = if slot.prior_caliper_m > 0.0 {
+                                    huber_nll_f32(
+                                        (obs.caliper_m - slot.prior_caliper_m) * mp.inv_sigma_width,
+                                    )
+                                } else {
+                                    0.5
+                                };
+                                let quad = _mm_mul_ps(d2, v_half_inv_sp2);
+                                let gt_huber = _mm_cmpgt_ps(d2, v_huber_sq);
+                                let nll_pos = if _mm_movemask_ps(_mm_and_ps(active, gt_huber)) != 0 {
+                                    let lin = _mm_mul_ps(
+                                        v_huber_delta,
+                                        _mm_sub_ps(_mm_mul_ps(_mm_sqrt_ps(d2), v_inv_sp), v_half_huber),
+                                    );
+                                    _mm_blendv_ps(quad, lin, gt_huber)
+                                } else {
+                                    quad
+                                };
+                                let nll = _mm_add_ps(nll_pos, _mm_set1_ps(nll_w));
+                                let better = _mm_and_ps(active, _mm_cmplt_ps(nll, v_best_nll));
+                                if _mm_movemask_ps(better) != 0 {
+                                    v_best_nll = _mm_blendv_ps(v_best_nll, nll, better);
+                                    v_best_d2 = _mm_blendv_ps(v_best_d2, d2, better);
+                                    v_best_row = _mm_blendv_epi8(
+                                        v_best_row,
+                                        _mm_set1_epi32(slot.row_id as i32),
+                                        _mm_castps_si128(better),
+                                    );
+                                }
+                            }
+                        } else {
+                            let mut cell_d2 = v_best_d2;
+                            let mut cell_row = v_best_row;
+                            let mut any_hit = false;
+                            for slot in &slots[start..end] {
+                                let dx = _mm_sub_ps(v_wx, _mm_set1_ps(slot.x_rel));
+                                let dy = _mm_sub_ps(v_wy, _mm_set1_ps(slot.y_rel));
+                                let d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+                                let better = _mm_and_ps(lane_mask_f, _mm_cmplt_ps(d2, cell_d2));
+                                if _mm_movemask_ps(better) != 0 {
+                                    any_hit = true;
+                                    cell_d2 = _mm_blendv_ps(cell_d2, d2, better);
+                                    cell_row = _mm_blendv_epi8(
+                                        cell_row,
+                                        _mm_set1_epi32(slot.row_id as i32),
+                                        _mm_castps_si128(better),
+                                    );
+                                }
+                            }
+                            if any_hit {
+                                let quad = _mm_mul_ps(cell_d2, v_half_inv_sp2);
+                                let gt_huber = _mm_cmpgt_ps(cell_d2, v_huber_sq);
+                                let nll_pos =
+                                    if _mm_movemask_ps(_mm_and_ps(lane_mask_f, gt_huber)) != 0 {
+                                        let lin = _mm_mul_ps(
+                                            v_huber_delta,
+                                            _mm_sub_ps(
+                                                _mm_mul_ps(_mm_sqrt_ps(cell_d2), v_inv_sp),
+                                                v_half_huber,
+                                            ),
+                                        );
+                                        _mm_blendv_ps(quad, lin, gt_huber)
+                                    } else {
+                                        quad
+                                    };
+                                let better = _mm_and_ps(lane_mask_f, _mm_cmplt_ps(nll_pos, v_best_nll));
+                                if _mm_movemask_ps(better) != 0 {
+                                    v_best_nll = _mm_blendv_ps(v_best_nll, nll_pos, better);
+                                    v_best_d2 = _mm_blendv_ps(v_best_d2, cell_d2, better);
+                                    v_best_row = _mm_blendv_epi8(
+                                        v_best_row,
+                                        cell_row,
+                                        _mm_castps_si128(better),
+                                    );
+                                }
                             }
                         }
                     }
                 }
 
-                ll -= obs.conf_weight * best.0;
-                let matched_row = best.1;
-                if matched_row != NO_ROW {
-                    let d2 = best.2;
-                    total_matches = total_matches.saturating_add(1);
-                    if r0 == matched_row {
-                        c0 = c0.saturating_add(1);
-                        d0 += d2;
-                    } else if r0 == NO_ROW {
-                        r0 = matched_row;
-                        c0 = 1;
-                        d0 = d2;
-                    } else if r1 == matched_row {
-                        c1 = c1.saturating_add(1);
-                        d1 += d2;
-                    } else if r1 == NO_ROW {
-                        r1 = matched_row;
-                        c1 = 1;
-                        d1 = d2;
-                    } else {
-                        let mut found = false;
-                        for entry in &mut extra_rows[..extra_len] {
-                            if entry.0 == matched_row {
-                                entry.1 = entry.1.saturating_add(1);
-                                entry.2 += d2;
-                                found = true;
-                                break;
+                v_ll = _mm_sub_ps(v_ll, _mm_mul_ps(_mm_set1_ps(obs.conf_weight), v_best_nll));
+                let matched_i = _mm_andnot_si128(_mm_cmpeq_epi32(v_best_row, v_ino_row), v_ineg1);
+                if _mm_movemask_epi8(matched_i) != 0 {
+                    v_matches = _mm_sub_epi32(v_matches, matched_i);
+                    let eq_r0 = _mm_and_si128(matched_i, _mm_cmpeq_epi32(v_best_row, v_r0));
+                    let set_r0 = _mm_and_si128(matched_i, _mm_cmpeq_epi32(v_r0, v_ino_row));
+                    let hit_r0 = _mm_or_si128(eq_r0, set_r0);
+                    v_r0 = _mm_blendv_epi8(v_r0, v_best_row, set_r0);
+                    v_c0 = _mm_sub_epi32(v_c0, hit_r0);
+                    v_d0 = _mm_add_ps(v_d0, _mm_and_ps(_mm_castsi128_ps(hit_r0), v_best_d2));
+
+                    let rem1 = _mm_andnot_si128(hit_r0, matched_i);
+                    if _mm_movemask_epi8(rem1) != 0 {
+                        let eq_r1 = _mm_and_si128(rem1, _mm_cmpeq_epi32(v_best_row, v_r1));
+                        let set_r1 = _mm_and_si128(rem1, _mm_cmpeq_epi32(v_r1, v_ino_row));
+                        let hit_r1 = _mm_or_si128(eq_r1, set_r1);
+                        v_r1 = _mm_blendv_epi8(v_r1, v_best_row, set_r1);
+                        v_c1 = _mm_sub_epi32(v_c1, hit_r1);
+                        v_d1 = _mm_add_ps(v_d1, _mm_and_ps(_mm_castsi128_ps(hit_r1), v_best_d2));
+
+                        let rem2 = _mm_andnot_si128(hit_r1, rem1);
+                        let mut rem2_bits = _mm_movemask_ps(_mm_castsi128_ps(rem2)) as u32;
+                        if rem2_bits != 0 {
+                            any_extra = true;
+                            let mut row_arr = [0u32; 4];
+                            let mut d2_arr = [0.0_f32; 4];
+                            _mm_storeu_si128(row_arr.as_mut_ptr().cast(), v_best_row);
+                            _mm_storeu_ps(d2_arr.as_mut_ptr(), v_best_d2);
+                            while rem2_bits != 0 {
+                                let k = rem2_bits.trailing_zeros() as usize;
+                                rem2_bits &= rem2_bits - 1;
+                                let rid = row_arr[k];
+                                let d2 = d2_arr[k];
+                                let elen = &mut extra_len[k];
+                                let mut found = false;
+                                for entry in &mut extra_rows[k][..*elen] {
+                                    if entry.0 == rid {
+                                        entry.1 = entry.1.saturating_add(1);
+                                        entry.2 += d2;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if !found && *elen < 2 {
+                                    extra_rows[k][*elen] = (rid, 1, d2);
+                                    *elen += 1;
+                                }
                             }
-                        }
-                        if !found && extra_len < extra_rows.len() {
-                            extra_rows[extra_len] = (matched_row, 1, d2);
-                            extra_len += 1;
                         }
                     }
                 }
             }
 
-            let (dom_row, dom_count, dom_d2) =
-                resolve_dominant_row(r0, c0, d0, r1, c1, d1, &extra_rows[..extra_len]);
-            step_ll[i] = ll;
-            particle_row[i] = dom_row;
-            particle_matches[i] = total_matches;
-            particle_d2_sum[i] = if dom_count > 0 {
-                dom_d2 / (dom_count as f32)
+            // SAFETY: `base + 4 <= n`.
+            _mm_storeu_ps(step_ll.as_mut_ptr().add(base), v_ll);
+            v_min_ll = _mm_min_ps(v_min_ll, v_ll);
+            v_max_ll = _mm_max_ps(v_max_ll, v_ll);
+
+            let mut m_arr = [0i32; 4];
+            _mm_storeu_si128(m_arr.as_mut_ptr().cast(), v_matches);
+            for k in 0..4 {
+                particle_matches[base + k] = m_arr[k].min(u16::MAX as i32) as u16;
+            }
+
+            if !any_extra && _mm_movemask_epi8(_mm_cmpeq_epi32(v_r1, v_ino_row)) == 0xFFFF {
+                _mm_storeu_si128(particle_row.as_mut_ptr().add(base).cast(), v_r0);
+                let has_c0 = _mm_castsi128_ps(_mm_cmpgt_epi32(v_c0, v_izero));
+                let safe_c0 = _mm_max_ps(_mm_cvtepi32_ps(v_c0), _mm_set1_ps(1.0_f32));
+                let d2_mean = _mm_blendv_ps(v_max_d2, _mm_div_ps(v_d0, safe_c0), has_c0);
+                _mm_storeu_ps(particle_d2_sum.as_mut_ptr().add(base), d2_mean);
             } else {
-                mp.max_dist_sq
-            };
-            if ll < min_ll {
-                min_ll = ll;
+                let mut r0_a = [0u32; 4];
+                let mut c0_a = [0i32; 4];
+                let mut d0_a = [0.0_f32; 4];
+                let mut r1_a = [0u32; 4];
+                let mut c1_a = [0i32; 4];
+                let mut d1_a = [0.0_f32; 4];
+                _mm_storeu_si128(r0_a.as_mut_ptr().cast(), v_r0);
+                _mm_storeu_si128(c0_a.as_mut_ptr().cast(), v_c0);
+                _mm_storeu_ps(d0_a.as_mut_ptr(), v_d0);
+                _mm_storeu_si128(r1_a.as_mut_ptr().cast(), v_r1);
+                _mm_storeu_si128(c1_a.as_mut_ptr().cast(), v_c1);
+                _mm_storeu_ps(d1_a.as_mut_ptr(), v_d1);
+                for k in 0..4 {
+                    let (dom_row, dom_count, dom_d2) = resolve_dominant_row(
+                        r0_a[k],
+                        c0_a[k].min(u16::MAX as i32) as u16,
+                        d0_a[k],
+                        r1_a[k],
+                        c1_a[k].min(u16::MAX as i32) as u16,
+                        d1_a[k],
+                        &extra_rows[k][..extra_len[k]],
+                    );
+                    particle_row[base + k] = dom_row;
+                    particle_d2_sum[base + k] = if dom_count > 0 {
+                        dom_d2 / (dom_count as f32)
+                    } else {
+                        mp.max_dist_sq
+                    };
+                }
             }
-            if ll > max_ll {
-                max_ll = ll;
+        }
+
+        let mut min_ll = if chunks > 0 {
+            hmin_ps_sse(v_min_ll)
+        } else {
+            f32::INFINITY
+        };
+        let mut max_ll = if chunks > 0 {
+            hmax_ps_sse(v_max_ll)
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        let rem = chunks * 4;
+        if rem < n {
+            let (t_min, t_max) = eval_particles_dilated_scalar(
+                &px_rel[rem..],
+                &py_rel[rem..],
+                &cos_f32[rem..],
+                &sin_f32[rem..],
+                obs_slice,
+                nx,
+                ny,
+                inv_cell_m,
+                offsets,
+                slots,
+                mp,
+                &mut step_ll[rem..],
+                &mut particle_row[rem..],
+                &mut particle_matches[rem..],
+                &mut particle_d2_sum[rem..],
+            );
+            if t_min < min_ll {
+                min_ll = t_min;
+            }
+            if t_max > max_ll {
+                max_ll = t_max;
             }
         }
 
         (min_ll, max_ll)
-    }
-
-    /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
-    #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn eval_blocks_single_obs_sse41(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        has_cal: bool,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        if blocks.is_empty() || slot_count == 0 {
-            return;
-        }
-        if has_cal {
-            score_blocks_caliper_sse41_inner(blocks, slot_count, wx, wy, obs_cal, mp, best);
-        } else {
-            score_blocks_pos_only_sse41_inner(blocks, slot_count, wx, wy, mp, best);
-        }
     }
 
     /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
@@ -2543,55 +2126,6 @@ mod sse41 {
 
     /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
     #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn project_affine_f64_sse41(
-        xs: &[f64],
-        ys: &[f64],
-        a_ux: f64,
-        a_uy: f64,
-        b_u: f64,
-        b_n: f64,
-        out_s: &mut [f64],
-        out_n: &mut [f64],
-    ) {
-        let n = xs.len();
-        assert_eq!(ys.len(), n);
-        assert_eq!(out_s.len(), n);
-        assert_eq!(out_n.len(), n);
-
-        let v_aux = _mm_set1_pd(a_ux);
-        let v_auy = _mm_set1_pd(a_uy);
-        let v_bu = _mm_set1_pd(b_u);
-        let v_bn = _mm_set1_pd(b_n);
-
-        let chunks = n / 2;
-        for c in 0..chunks {
-            let base = c * 2;
-            // SAFETY: `base + 2 <= n`.
-            let vx = _mm_loadu_pd(xs.as_ptr().add(base));
-            let vy = _mm_loadu_pd(ys.as_ptr().add(base));
-            let vs = _mm_add_pd(_mm_add_pd(_mm_mul_pd(v_aux, vx), _mm_mul_pd(v_auy, vy)), v_bu);
-            let vn = _mm_add_pd(_mm_sub_pd(_mm_mul_pd(v_aux, vy), _mm_mul_pd(v_auy, vx)), v_bn);
-            _mm_storeu_pd(out_s.as_mut_ptr().add(base), vs);
-            _mm_storeu_pd(out_n.as_mut_ptr().add(base), vn);
-        }
-        let rem = chunks * 2;
-        if rem < n {
-            project_affine_f64_scalar(
-                &xs[rem..],
-                &ys[rem..],
-                a_ux,
-                a_uy,
-                b_u,
-                b_n,
-                &mut out_s[rem..],
-                &mut out_n[rem..],
-            );
-        }
-    }
-
-    /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
-    #[target_feature(enable = "sse4.1")]
     pub(crate) unsafe fn count_line_inliers_sse41(
         s: &[f32],
         n: &[f32],
@@ -2627,136 +2161,6 @@ mod sse41 {
 
     /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
     #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn score_mlesac_residuals_sse41(
-        ds: &[f32],
-        dn: &[f32],
-        det_cal: &[f32],
-        slot_cal: &[f32],
-        inv_tol2: f32,
-        inv_max_n2: f32,
-        inv_cal_sigma: f32,
-        mut out_rew: Option<&mut [f32]>,
-    ) -> (f64, f64) {
-        let len = ds.len();
-        assert_eq!(dn.len(), len);
-        assert_eq!(det_cal.len(), len);
-        assert_eq!(slot_cal.len(), len);
-        if let Some(buf) = out_rew.as_deref() {
-            assert_eq!(buf.len(), len);
-        }
-
-        let v_inv_tol2 = _mm_set1_ps(inv_tol2);
-        let v_inv_n2 = _mm_set1_ps(inv_max_n2);
-        let v_inv_cal = _mm_set1_ps(inv_cal_sigma);
-        let v_1_5 = _mm_set1_ps(1.5_f32);
-        let v_2_5 = _mm_set1_ps(2.5_f32);
-        let v_0_4 = _mm_set1_ps(0.4_f32);
-        let v_0_35 = _mm_set1_ps(0.35_f32);
-        let v_0_30 = _mm_set1_ps(0.30_f32);
-        let v_1_0 = _mm_set1_ps(1.0_f32);
-        let v_0_1 = _mm_set1_ps(0.1_f32);
-        let v_zero = _mm_setzero_ps();
-        let v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFF_u32 as i32));
-        let use_cal = inv_cal_sigma > 0.0;
-
-        let chunks = len / 4;
-        let mut v_mlesac = _mm_setzero_ps();
-        let mut v_res = _mm_setzero_ps();
-
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let v_ds = _mm_loadu_ps(ds.as_ptr().add(base));
-            let v_dn = _mm_loadu_ps(dn.as_ptr().add(base));
-            let v_ds2 = _mm_mul_ps(v_ds, v_ds);
-            let v_dn2 = _mm_mul_ps(v_dn, v_dn);
-            let v_err2 = _mm_add_ps(v_ds2, v_dn2);
-            let g = _mm_add_ps(_mm_mul_ps(v_ds2, v_inv_tol2), _mm_mul_ps(v_dn2, v_inv_n2));
-            let geom = _mm_min_ps(g, v_1_5);
-
-            let cal_norm2 = if use_cal {
-                let v_dc = _mm_loadu_ps(det_cal.as_ptr().add(base));
-                let v_sc = _mm_loadu_ps(slot_cal.as_ptr().add(base));
-                let valid = _mm_and_ps(_mm_cmpgt_ps(v_dc, v_zero), _mm_cmpgt_ps(v_sc, v_zero));
-                let diff = _mm_mul_ps(_mm_and_ps(_mm_sub_ps(v_dc, v_sc), v_abs_mask), v_inv_cal);
-                let zn = _mm_mul_ps(_mm_min_ps(diff, v_2_5), v_0_4);
-                _mm_and_ps(_mm_mul_ps(zn, zn), valid)
-            } else {
-                v_zero
-            };
-
-            let r = _mm_sub_ps(
-                _mm_sub_ps(v_1_0, _mm_mul_ps(v_0_35, geom)),
-                _mm_mul_ps(v_0_30, cal_norm2),
-            );
-            let rew = _mm_max_ps(r, v_0_1);
-            if let Some(buf) = out_rew.as_deref_mut() {
-                _mm_storeu_ps(buf.as_mut_ptr().add(base), rew);
-            }
-            v_mlesac = _mm_add_ps(v_mlesac, rew);
-            v_res = _mm_add_ps(v_res, v_err2);
-        }
-
-        let mut mlesac = hsum_ps_f64_sse(v_mlesac);
-        let mut res_sum = hsum_ps_f64_sse(v_res);
-
-        let rem = chunks * 4;
-        if rem < len {
-            let tail_buf = out_rew.map(|b| &mut b[rem..]);
-            let (tm, tr) = score_mlesac_residuals_scalar(
-                &ds[rem..],
-                &dn[rem..],
-                &det_cal[rem..],
-                &slot_cal[rem..],
-                inv_tol2,
-                inv_max_n2,
-                inv_cal_sigma,
-                tail_buf,
-            );
-            mlesac += tm;
-            res_sum += tr;
-        }
-        (mlesac, res_sum)
-    }
-
-    /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
-    #[target_feature(enable = "sse4.1")]
-    pub(crate) unsafe fn normalize_segments_sse41(
-        dx: &[f64],
-        dy: &[f64],
-        out_len: &mut [f64],
-        out_tx: &mut [f64],
-        out_ty: &mut [f64],
-    ) {
-        let len = dx.len();
-        assert_eq!(dy.len(), len);
-        assert_eq!(out_len.len(), len);
-        assert_eq!(out_tx.len(), len);
-        assert_eq!(out_ty.len(), len);
-
-        let chunks = len / 2;
-        for c in 0..chunks {
-            let base = c * 2;
-            // SAFETY: `base + 2 <= len`.
-            let vdx = _mm_loadu_pd(dx.as_ptr().add(base));
-            let vdy = _mm_loadu_pd(dy.as_ptr().add(base));
-            let vlen = _mm_sqrt_pd(_mm_add_pd(_mm_mul_pd(vdx, vdx), _mm_mul_pd(vdy, vdy)));
-            _mm_storeu_pd(out_len.as_mut_ptr().add(base), vlen);
-            _mm_storeu_pd(out_tx.as_mut_ptr().add(base), _mm_div_pd(vdx, vlen));
-            _mm_storeu_pd(out_ty.as_mut_ptr().add(base), _mm_div_pd(vdy, vlen));
-        }
-        for i in (chunks * 2)..len {
-            let d2 = dx[i] * dx[i] + dy[i] * dy[i];
-            let l = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2)));
-            out_len[i] = l;
-            out_tx[i] = dx[i] / l;
-            out_ty[i] = dy[i] / l;
-        }
-    }
-
-    /// SAFETY: Caller must guarantee SSE4.1 CPU feature is available.
-    #[target_feature(enable = "sse4.1")]
     pub(crate) unsafe fn sum_w2_sse41(weights: &[f32]) -> f64 {
         let len = weights.len();
         let chunks = len / 4;
@@ -2777,7 +2181,7 @@ mod sse41 {
 }
 
 // ---------------------------------------------------------------------------
-// AArch64 NEON kernels (4-wide f32, 2-wide f64)
+// AArch64 NEON kernels (4-particle-parallel f32, 2-wide f64)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -2785,12 +2189,12 @@ mod neon {
     use core::arch::aarch64::*;
 
     use super::{
-        count_line_inliers_scalar, predict_particles_scalar, project_affine_f64_scalar,
-        resolve_dominant_row, score_mlesac_residuals_scalar,
+        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
+        resolve_dominant_row,
     };
-    use crate::math::{fast_exp_neg_f32, fast_sqrt_f32, wrap_angle_f32};
+    use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
-        CellSpan, GridCellBlock8, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
+        huber_nll_f32, GridSlot, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
         NO_ROW,
     };
     use crate::types::Particle;
@@ -2885,143 +2289,6 @@ mod neon {
         vbslq_f32(valid, vmulq_f32(p, pow2), vdupq_n_f32(0.0_f32))
     }
 
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn score_blocks_caliper_neon_inner(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = vdupq_n_f32(wx);
-        let v_wy = vdupq_n_f32(wy);
-        let v_obs_cal = vdupq_n_f32(obs_cal);
-        let v_max_d2 = vdupq_n_f32(mp.max_dist_sq);
-        let v_huber_sq = vdupq_n_f32(mp.huber_pos_sq);
-        let v_half_inv_sp2 = vdupq_n_f32(0.5 * mp.inv_sigma_pos2);
-        let v_inv_sp = vdupq_n_f32(mp.inv_sigma_pos);
-        let v_inv_sw = vdupq_n_f32(mp.inv_sigma_width);
-        let v_huber_delta = vdupq_n_f32(HUBER_DELTA_F32);
-        let v_half_huber = vdupq_n_f32(HALF_HUBER_DELTA_F32);
-        let v_half = vdupq_n_f32(0.5_f32);
-        let v_zero = vdupq_n_f32(0.0_f32);
-
-        let mut best_nll = best.0;
-        let mut best_row = best.1;
-        let mut best_d2 = best.2;
-        let mut rem = slot_count;
-
-        for blk in blocks {
-            let halves = if rem > 4 { 2usize } else { 1usize };
-            rem = rem.saturating_sub(8);
-            for h in 0..halves {
-                let off = h * 4;
-                // SAFETY: `off` is 0 or 4 inside `[f32; 8]`.
-                let dx = vsubq_f32(v_wx, vld1q_f32(blk.xs.as_ptr().add(off)));
-                let dy = vsubq_f32(v_wy, vld1q_f32(blk.ys.as_ptr().add(off)));
-                let v_d2 = vfmaq_f32(vmulq_f32(dy, dy), dx, dx);
-                let in_range = vcleq_f32(v_d2, v_max_d2);
-                if vmaxvq_u32(in_range) == 0 {
-                    continue;
-                }
-
-                let quad = vmulq_f32(v_d2, v_half_inv_sp2);
-                let gt_huber = vcgtq_f32(v_d2, v_huber_sq);
-                let nll_pos = if vmaxvq_u32(vandq_u32(in_range, gt_huber)) != 0 {
-                    let lin = vmulq_f32(
-                        v_huber_delta,
-                        vsubq_f32(vmulq_f32(vsqrtq_f32(v_d2), v_inv_sp), v_half_huber),
-                    );
-                    vbslq_f32(gt_huber, lin, quad)
-                } else {
-                    quad
-                };
-
-                let v_cal = vld1q_f32(blk.cals.as_ptr().add(off));
-                let has_prior = vcgtq_f32(v_cal, v_zero);
-                let ar = vmulq_f32(vabdq_f32(v_obs_cal, v_cal), v_inv_sw);
-                let w_quad = vmulq_f32(v_half, vmulq_f32(ar, ar));
-                let w_lin = vmulq_f32(v_huber_delta, vsubq_f32(ar, v_half_huber));
-                let w_huber = vbslq_f32(vcgtq_f32(ar, v_huber_delta), w_lin, w_quad);
-                let nll_w = vbslq_f32(has_prior, w_huber, v_half);
-
-                let v_best = vdupq_n_f32(best_nll);
-                let v_nll = vbslq_f32(in_range, vaddq_f32(nll_pos, nll_w), v_best);
-                let block_min = vminvq_f32(v_nll);
-                if block_min < best_nll {
-                    let mut nll_arr = [0.0_f32; 4];
-                    let mut d2_arr = [0.0_f32; 4];
-                    vst1q_f32(nll_arr.as_mut_ptr(), v_nll);
-                    vst1q_f32(d2_arr.as_mut_ptr(), v_d2);
-                    for lane in 0..4 {
-                        if nll_arr[lane] == block_min {
-                            best_nll = block_min;
-                            best_row = blk.row_ids[off + lane];
-                            best_d2 = d2_arr[lane];
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        *best = (best_nll, best_row, best_d2);
-    }
-
-    #[inline]
-    unsafe fn score_blocks_pos_only_neon_inner(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = vdupq_n_f32(wx);
-        let v_wy = vdupq_n_f32(wy);
-        let mut best_local_d2 = best.2;
-        let mut found_row = best.1;
-        let mut rem = slot_count;
-
-        for blk in blocks {
-            let halves = if rem > 4 { 2usize } else { 1usize };
-            rem = rem.saturating_sub(8);
-            for h in 0..halves {
-                let off = h * 4;
-                // SAFETY: `off` is 0 or 4 inside `[f32; 8]`.
-                let dx = vsubq_f32(v_wx, vld1q_f32(blk.xs.as_ptr().add(off)));
-                let dy = vsubq_f32(v_wy, vld1q_f32(blk.ys.as_ptr().add(off)));
-                let v_d2 = vfmaq_f32(vmulq_f32(dy, dy), dx, dx);
-                let block_min_d2 = vminvq_f32(v_d2);
-                if block_min_d2 < best_local_d2 {
-                    let mut d2_arr = [0.0_f32; 4];
-                    vst1q_f32(d2_arr.as_mut_ptr(), v_d2);
-                    for lane in 0..4 {
-                        if d2_arr[lane] == block_min_d2 {
-                            best_local_d2 = block_min_d2;
-                            found_row = blk.row_ids[off + lane];
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if found_row != best.1 || best_local_d2 < best.2 {
-            let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
-                0.5 * best_local_d2 * mp.inv_sigma_pos2
-            } else {
-                HUBER_DELTA_F32
-                    * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
-            };
-            if nll_pos < best.0 {
-                *best = (nll_pos, found_row, best_local_d2);
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn eval_particles_dilated_neon(
         px_rel: &[f32],
@@ -3032,8 +2299,8 @@ mod neon {
         nx: u32,
         ny: u32,
         inv_cell_m: f32,
-        cells: &[CellSpan],
-        blocks: &[GridCellBlock8],
+        offsets: &[u32],
+        slots: &[GridSlot],
         mp: &MatchParams,
         step_ll: &mut [f32],
         particle_row: &mut [u32],
@@ -3048,142 +2315,298 @@ mod neon {
         assert_eq!(particle_row.len(), n);
         assert_eq!(particle_matches.len(), n);
         assert_eq!(particle_d2_sum.len(), n);
-        assert!(cells.len() >= (nx as usize).saturating_mul(ny as usize));
+        assert!(offsets.len() > (nx as usize).saturating_mul(ny as usize));
 
-        let nx_usize = nx as usize;
-        let mut min_ll = f32::INFINITY;
-        let mut max_ll = f32::NEG_INFINITY;
+        let v_inv_cell = vdupq_n_f32(inv_cell_m);
+        let v_nx = vdupq_n_s32(nx as i32);
+        let v_ny = vdupq_n_s32(ny as i32);
+        let v_ineg1 = vdupq_n_s32(-1);
+        let v_izero = vdupq_n_s32(0);
+        let v_ino_row = vdupq_n_u32(NO_ROW);
+        let v_zero = vdupq_n_f32(0.0_f32);
+        let v_outlier_floor = vdupq_n_f32(mp.outlier_nll_floor);
+        let v_max_d2 = vdupq_n_f32(mp.max_dist_sq);
+        let v_huber_sq = vdupq_n_f32(mp.huber_pos_sq);
+        let v_half_inv_sp2 = vdupq_n_f32(0.5 * mp.inv_sigma_pos2);
+        let v_inv_sp = vdupq_n_f32(mp.inv_sigma_pos);
+        let v_huber_delta = vdupq_n_f32(HUBER_DELTA_F32);
+        let v_half_huber = vdupq_n_f32(HALF_HUBER_DELTA_F32);
 
-        for i in 0..n {
-            let px = px_rel[i];
-            let py = py_rel[i];
-            let c = cos_f32[i];
-            let s = sin_f32[i];
-            let mut ll = 0.0_f32;
-            let mut total_matches: u16 = 0;
-            let mut r0 = NO_ROW;
-            let mut c0: u16 = 0;
-            let mut d0 = 0.0_f32;
-            let mut r1 = NO_ROW;
-            let mut c1: u16 = 0;
-            let mut d1 = 0.0_f32;
-            let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
-            let mut extra_len = 0usize;
+        let mut v_min_ll = vdupq_n_f32(f32::INFINITY);
+        let mut v_max_ll = vdupq_n_f32(f32::NEG_INFINITY);
+
+        let chunks = n / 4;
+        for blk in 0..chunks {
+            let base = blk * 4;
+            // SAFETY: `base + 4 <= n`.
+            let v_px = vld1q_f32(px_rel.as_ptr().add(base));
+            let v_py = vld1q_f32(py_rel.as_ptr().add(base));
+            let v_c = vld1q_f32(cos_f32.as_ptr().add(base));
+            let v_s = vld1q_f32(sin_f32.as_ptr().add(base));
+
+            let mut v_ll = v_zero;
+            let mut v_matches = v_izero;
+            let mut v_r0 = v_ino_row;
+            let mut v_c0 = v_izero;
+            let mut v_d0 = v_zero;
+            let mut v_r1 = v_ino_row;
+            let mut v_c1 = v_izero;
+            let mut v_d1 = v_zero;
+            let mut extra_rows: [[(u32, u16, f32); 2]; 4] = [[(NO_ROW, 0, 0.0); 2]; 4];
+            let mut extra_len = [0usize; 4];
 
             for obs in obs_slice {
-                let wx = px + c * obs.x_m - s * obs.y_m;
-                let wy = py + s * obs.x_m + c * obs.y_m;
-                let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+                let v_ox = vdupq_n_f32(obs.x_m);
+                let v_oy = vdupq_n_f32(obs.y_m);
+                let v_wx = vfmaq_f32(vfmsq_f32(v_px, v_s, v_oy), v_c, v_ox);
+                let v_wy = vfmaq_f32(vfmaq_f32(v_py, v_c, v_oy), v_s, v_ox);
 
-                if wx >= 0.0 && wy >= 0.0 {
-                    let cx = (wx * inv_cell_m) as u32;
-                    let cy = (wy * inv_cell_m) as u32;
-                    if cx < nx && cy < ny {
-                        let span = cells[(cy as usize) * nx_usize + (cx as usize)];
-                        if span.slot_count > 0 {
-                            let b_start = span.block_start as usize;
-                            let b_count = (span.slot_count as usize).div_ceil(8);
-                            let slice = &blocks[b_start..b_start + b_count];
-                            if obs.has_caliper {
-                                score_blocks_caliper_neon_inner(
-                                    slice,
-                                    span.slot_count as usize,
-                                    wx,
-                                    wy,
-                                    obs.caliper_m,
-                                    mp,
-                                    &mut best,
-                                );
-                            } else {
-                                score_blocks_pos_only_neon_inner(
-                                    slice,
-                                    span.slot_count as usize,
-                                    wx,
-                                    wy,
-                                    mp,
-                                    &mut best,
-                                );
+                let v_cx = vcvtmq_s32_f32(vmulq_f32(v_wx, v_inv_cell));
+                let v_cy = vcvtmq_s32_f32(vmulq_f32(v_wy, v_inv_cell));
+                let in_bounds = vandq_u32(
+                    vandq_u32(vcgtq_s32(v_cx, v_ineg1), vcltq_s32(v_cx, v_nx)),
+                    vandq_u32(vcgtq_s32(v_cy, v_ineg1), vcltq_s32(v_cy, v_ny)),
+                );
+
+                let mut v_best_nll = v_outlier_floor;
+                let mut v_best_row = v_ino_row;
+                let mut v_best_d2 = v_max_d2;
+
+                if vmaxvq_u32(in_bounds) != 0 {
+                    let v_cid = vbslq_s32(in_bounds, vmlaq_s32(v_cx, v_cy, v_nx), v_ineg1);
+                    let mut cid_arr = [0i32; 4];
+                    vst1q_s32(cid_arr.as_mut_ptr(), v_cid);
+                    let mut done = [false; 4];
+                    for lane in 0..4 {
+                        if cid_arr[lane] < 0 {
+                            done[lane] = true;
+                        }
+                    }
+
+                    for lane in 0..4 {
+                        if done[lane] {
+                            continue;
+                        }
+                        let cid = cid_arr[lane];
+                        for other in lane..4 {
+                            if cid_arr[other] == cid {
+                                done[other] = true;
+                            }
+                        }
+                        let lane_mask = vceqq_s32(v_cid, vdupq_n_s32(cid));
+                        let cell_idx = cid as usize;
+                        let start = offsets[cell_idx] as usize;
+                        let end = offsets[cell_idx + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+
+                        if obs.has_caliper {
+                            for slot in &slots[start..end] {
+                                let dx = vsubq_f32(v_wx, vdupq_n_f32(slot.x_rel));
+                                let dy = vsubq_f32(v_wy, vdupq_n_f32(slot.y_rel));
+                                let d2 = vfmaq_f32(vmulq_f32(dy, dy), dx, dx);
+                                let active = vandq_u32(lane_mask, vcleq_f32(d2, v_max_d2));
+                                if vmaxvq_u32(active) == 0 {
+                                    continue;
+                                }
+                                let nll_w = if slot.prior_caliper_m > 0.0 {
+                                    huber_nll_f32(
+                                        (obs.caliper_m - slot.prior_caliper_m) * mp.inv_sigma_width,
+                                    )
+                                } else {
+                                    0.5
+                                };
+                                let quad = vmulq_f32(d2, v_half_inv_sp2);
+                                let gt_huber = vcgtq_f32(d2, v_huber_sq);
+                                let nll_pos = if vmaxvq_u32(vandq_u32(active, gt_huber)) != 0 {
+                                    let lin = vmulq_f32(
+                                        v_huber_delta,
+                                        vsubq_f32(vmulq_f32(vsqrtq_f32(d2), v_inv_sp), v_half_huber),
+                                    );
+                                    vbslq_f32(gt_huber, lin, quad)
+                                } else {
+                                    quad
+                                };
+                                let nll = vaddq_f32(nll_pos, vdupq_n_f32(nll_w));
+                                let better = vandq_u32(active, vcltq_f32(nll, v_best_nll));
+                                if vmaxvq_u32(better) != 0 {
+                                    v_best_nll = vbslq_f32(better, nll, v_best_nll);
+                                    v_best_d2 = vbslq_f32(better, d2, v_best_d2);
+                                    v_best_row =
+                                        vbslq_u32(better, vdupq_n_u32(slot.row_id), v_best_row);
+                                }
+                            }
+                        } else {
+                            let mut cell_d2 = v_best_d2;
+                            let mut cell_row = v_best_row;
+                            let mut any_hit = false;
+                            for slot in &slots[start..end] {
+                                let dx = vsubq_f32(v_wx, vdupq_n_f32(slot.x_rel));
+                                let dy = vsubq_f32(v_wy, vdupq_n_f32(slot.y_rel));
+                                let d2 = vfmaq_f32(vmulq_f32(dy, dy), dx, dx);
+                                let better = vandq_u32(lane_mask, vcltq_f32(d2, cell_d2));
+                                if vmaxvq_u32(better) != 0 {
+                                    any_hit = true;
+                                    cell_d2 = vbslq_f32(better, d2, cell_d2);
+                                    cell_row = vbslq_u32(better, vdupq_n_u32(slot.row_id), cell_row);
+                                }
+                            }
+                            if any_hit {
+                                let quad = vmulq_f32(cell_d2, v_half_inv_sp2);
+                                let gt_huber = vcgtq_f32(cell_d2, v_huber_sq);
+                                let nll_pos = if vmaxvq_u32(vandq_u32(lane_mask, gt_huber)) != 0 {
+                                    let lin = vmulq_f32(
+                                        v_huber_delta,
+                                        vsubq_f32(
+                                            vmulq_f32(vsqrtq_f32(cell_d2), v_inv_sp),
+                                            v_half_huber,
+                                        ),
+                                    );
+                                    vbslq_f32(gt_huber, lin, quad)
+                                } else {
+                                    quad
+                                };
+                                let better = vandq_u32(lane_mask, vcltq_f32(nll_pos, v_best_nll));
+                                if vmaxvq_u32(better) != 0 {
+                                    v_best_nll = vbslq_f32(better, nll_pos, v_best_nll);
+                                    v_best_d2 = vbslq_f32(better, cell_d2, v_best_d2);
+                                    v_best_row = vbslq_u32(better, cell_row, v_best_row);
+                                }
                             }
                         }
                     }
                 }
 
-                ll -= obs.conf_weight * best.0;
-                let matched_row = best.1;
-                if matched_row != NO_ROW {
-                    let d2 = best.2;
-                    total_matches = total_matches.saturating_add(1);
-                    if r0 == matched_row {
-                        c0 = c0.saturating_add(1);
-                        d0 += d2;
-                    } else if r0 == NO_ROW {
-                        r0 = matched_row;
-                        c0 = 1;
-                        d0 = d2;
-                    } else if r1 == matched_row {
-                        c1 = c1.saturating_add(1);
-                        d1 += d2;
-                    } else if r1 == NO_ROW {
-                        r1 = matched_row;
-                        c1 = 1;
-                        d1 = d2;
-                    } else {
-                        let mut found = false;
-                        for entry in &mut extra_rows[..extra_len] {
-                            if entry.0 == matched_row {
-                                entry.1 = entry.1.saturating_add(1);
-                                entry.2 += d2;
-                                found = true;
-                                break;
+                v_ll = vfmsq_f32(v_ll, vdupq_n_f32(obs.conf_weight), v_best_nll);
+                let matched = vmvnq_u32(vceqq_u32(v_best_row, v_ino_row));
+                if vmaxvq_u32(matched) != 0 {
+                    v_matches = vsubq_s32(v_matches, vreinterpretq_s32_u32(matched));
+                    let eq_r0 = vandq_u32(matched, vceqq_u32(v_best_row, v_r0));
+                    let set_r0 = vandq_u32(matched, vceqq_u32(v_r0, v_ino_row));
+                    let hit_r0 = vorrq_u32(eq_r0, set_r0);
+                    v_r0 = vbslq_u32(set_r0, v_best_row, v_r0);
+                    v_c0 = vsubq_s32(v_c0, vreinterpretq_s32_u32(hit_r0));
+                    v_d0 = vaddq_f32(v_d0, vbslq_f32(hit_r0, v_best_d2, v_zero));
+
+                    let rem1 = vbicq_u32(matched, hit_r0);
+                    if vmaxvq_u32(rem1) != 0 {
+                        let eq_r1 = vandq_u32(rem1, vceqq_u32(v_best_row, v_r1));
+                        let set_r1 = vandq_u32(rem1, vceqq_u32(v_r1, v_ino_row));
+                        let hit_r1 = vorrq_u32(eq_r1, set_r1);
+                        v_r1 = vbslq_u32(set_r1, v_best_row, v_r1);
+                        v_c1 = vsubq_s32(v_c1, vreinterpretq_s32_u32(hit_r1));
+                        v_d1 = vaddq_f32(v_d1, vbslq_f32(hit_r1, v_best_d2, v_zero));
+
+                        let rem2 = vbicq_u32(rem1, hit_r1);
+                        if vmaxvq_u32(rem2) != 0 {
+                            let mut rem2_a = [0u32; 4];
+                            let mut row_a = [0u32; 4];
+                            let mut d2_a = [0.0_f32; 4];
+                            vst1q_u32(rem2_a.as_mut_ptr(), rem2);
+                            vst1q_u32(row_a.as_mut_ptr(), v_best_row);
+                            vst1q_f32(d2_a.as_mut_ptr(), v_best_d2);
+                            for k in 0..4 {
+                                if rem2_a[k] != 0 {
+                                    let rid = row_a[k];
+                                    let d2 = d2_a[k];
+                                    let elen = &mut extra_len[k];
+                                    let mut found = false;
+                                    for entry in &mut extra_rows[k][..*elen] {
+                                        if entry.0 == rid {
+                                            entry.1 = entry.1.saturating_add(1);
+                                            entry.2 += d2;
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    if !found && *elen < 2 {
+                                        extra_rows[k][*elen] = (rid, 1, d2);
+                                        *elen += 1;
+                                    }
+                                }
                             }
-                        }
-                        if !found && extra_len < extra_rows.len() {
-                            extra_rows[extra_len] = (matched_row, 1, d2);
-                            extra_len += 1;
                         }
                     }
                 }
             }
 
-            let (dom_row, dom_count, dom_d2) =
-                resolve_dominant_row(r0, c0, d0, r1, c1, d1, &extra_rows[..extra_len]);
-            step_ll[i] = ll;
-            particle_row[i] = dom_row;
-            particle_matches[i] = total_matches;
-            particle_d2_sum[i] = if dom_count > 0 {
-                dom_d2 / (dom_count as f32)
-            } else {
-                mp.max_dist_sq
-            };
-            if ll < min_ll {
-                min_ll = ll;
+            vst1q_f32(step_ll.as_mut_ptr().add(base), v_ll);
+            v_min_ll = vminq_f32(v_min_ll, v_ll);
+            v_max_ll = vmaxq_f32(v_max_ll, v_ll);
+
+            let mut m_arr = [0i32; 4];
+            let mut r0_a = [0u32; 4];
+            let mut c0_a = [0i32; 4];
+            let mut d0_a = [0.0_f32; 4];
+            let mut r1_a = [0u32; 4];
+            let mut c1_a = [0i32; 4];
+            let mut d1_a = [0.0_f32; 4];
+            vst1q_s32(m_arr.as_mut_ptr(), v_matches);
+            vst1q_u32(r0_a.as_mut_ptr(), v_r0);
+            vst1q_s32(c0_a.as_mut_ptr(), v_c0);
+            vst1q_f32(d0_a.as_mut_ptr(), v_d0);
+            vst1q_u32(r1_a.as_mut_ptr(), v_r1);
+            vst1q_s32(c1_a.as_mut_ptr(), v_c1);
+            vst1q_f32(d1_a.as_mut_ptr(), v_d1);
+            for k in 0..4 {
+                particle_matches[base + k] = m_arr[k].min(u16::MAX as i32) as u16;
+                let (dom_row, dom_count, dom_d2) = resolve_dominant_row(
+                    r0_a[k],
+                    c0_a[k].min(u16::MAX as i32) as u16,
+                    d0_a[k],
+                    r1_a[k],
+                    c1_a[k].min(u16::MAX as i32) as u16,
+                    d1_a[k],
+                    &extra_rows[k][..extra_len[k]],
+                );
+                particle_row[base + k] = dom_row;
+                particle_d2_sum[base + k] = if dom_count > 0 {
+                    dom_d2 / (dom_count as f32)
+                } else {
+                    mp.max_dist_sq
+                };
             }
-            if ll > max_ll {
-                max_ll = ll;
+        }
+
+        let mut min_ll = if chunks > 0 {
+            vminvq_f32(v_min_ll)
+        } else {
+            f32::INFINITY
+        };
+        let mut max_ll = if chunks > 0 {
+            vmaxvq_f32(v_max_ll)
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        let rem = chunks * 4;
+        if rem < n {
+            let (t_min, t_max) = eval_particles_dilated_scalar(
+                &px_rel[rem..],
+                &py_rel[rem..],
+                &cos_f32[rem..],
+                &sin_f32[rem..],
+                obs_slice,
+                nx,
+                ny,
+                inv_cell_m,
+                offsets,
+                slots,
+                mp,
+                &mut step_ll[rem..],
+                &mut particle_row[rem..],
+                &mut particle_matches[rem..],
+                &mut particle_d2_sum[rem..],
+            );
+            if t_min < min_ll {
+                min_ll = t_min;
+            }
+            if t_max > max_ll {
+                max_ll = t_max;
             }
         }
         (min_ll, max_ll)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn eval_blocks_single_obs_neon(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        has_cal: bool,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        if blocks.is_empty() || slot_count == 0 {
-            return;
-        }
-        if has_cal {
-            score_blocks_caliper_neon_inner(blocks, slot_count, wx, wy, obs_cal, mp, best);
-        } else {
-            score_blocks_pos_only_neon_inner(blocks, slot_count, wx, wy, mp, best);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3464,52 +2887,6 @@ mod neon {
         (xm, ym, theta_mean, vx, vy, vt)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn project_affine_f64_neon(
-        xs: &[f64],
-        ys: &[f64],
-        a_ux: f64,
-        a_uy: f64,
-        b_u: f64,
-        b_n: f64,
-        out_s: &mut [f64],
-        out_n: &mut [f64],
-    ) {
-        let n = xs.len();
-        assert_eq!(ys.len(), n);
-        assert_eq!(out_s.len(), n);
-        assert_eq!(out_n.len(), n);
-        let v_aux = vdupq_n_f64(a_ux);
-        let v_auy = vdupq_n_f64(a_uy);
-        let v_bu = vdupq_n_f64(b_u);
-        let v_bn = vdupq_n_f64(b_n);
-
-        let chunks = n / 2;
-        for c in 0..chunks {
-            let base = c * 2;
-            // SAFETY: `base + 2 <= n`.
-            let vx = vld1q_f64(xs.as_ptr().add(base));
-            let vy = vld1q_f64(ys.as_ptr().add(base));
-            let vs = vfmaq_f64(vfmaq_f64(v_bu, v_auy, vy), v_aux, vx);
-            let vn = vfmsq_f64(vfmaq_f64(v_bn, v_aux, vy), v_auy, vx);
-            vst1q_f64(out_s.as_mut_ptr().add(base), vs);
-            vst1q_f64(out_n.as_mut_ptr().add(base), vn);
-        }
-        let rem = chunks * 2;
-        if rem < n {
-            project_affine_f64_scalar(
-                &xs[rem..],
-                &ys[rem..],
-                a_ux,
-                a_uy,
-                b_u,
-                b_n,
-                &mut out_s[rem..],
-                &mut out_n[rem..],
-            );
-        }
-    }
-
     pub(crate) unsafe fn count_line_inliers_neon(
         s: &[f32],
         n: &[f32],
@@ -3539,123 +2916,6 @@ mod neon {
         count
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn score_mlesac_residuals_neon(
-        ds: &[f32],
-        dn: &[f32],
-        det_cal: &[f32],
-        slot_cal: &[f32],
-        inv_tol2: f32,
-        inv_max_n2: f32,
-        inv_cal_sigma: f32,
-        mut out_rew: Option<&mut [f32]>,
-    ) -> (f64, f64) {
-        let len = ds.len();
-        assert_eq!(dn.len(), len);
-        assert_eq!(det_cal.len(), len);
-        assert_eq!(slot_cal.len(), len);
-        if let Some(buf) = out_rew.as_deref() {
-            assert_eq!(buf.len(), len);
-        }
-        let v_inv_tol2 = vdupq_n_f32(inv_tol2);
-        let v_inv_n2 = vdupq_n_f32(inv_max_n2);
-        let v_inv_cal = vdupq_n_f32(inv_cal_sigma);
-        let v_1_5 = vdupq_n_f32(1.5_f32);
-        let v_2_5 = vdupq_n_f32(2.5_f32);
-        let v_0_4 = vdupq_n_f32(0.4_f32);
-        let v_0_35 = vdupq_n_f32(0.35_f32);
-        let v_0_30 = vdupq_n_f32(0.30_f32);
-        let v_1_0 = vdupq_n_f32(1.0_f32);
-        let v_0_1 = vdupq_n_f32(0.1_f32);
-        let v_zero = vdupq_n_f32(0.0_f32);
-        let use_cal = inv_cal_sigma > 0.0;
-
-        let chunks = len / 4;
-        let mut v_mlesac = vdupq_n_f32(0.0_f32);
-        let mut v_res = vdupq_n_f32(0.0_f32);
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let v_ds = vld1q_f32(ds.as_ptr().add(base));
-            let v_dn = vld1q_f32(dn.as_ptr().add(base));
-            let v_ds2 = vmulq_f32(v_ds, v_ds);
-            let v_dn2 = vmulq_f32(v_dn, v_dn);
-            let v_err2 = vaddq_f32(v_ds2, v_dn2);
-            let g = vfmaq_f32(vmulq_f32(v_dn2, v_inv_n2), v_ds2, v_inv_tol2);
-            let geom = vminq_f32(g, v_1_5);
-
-            let cal_norm2 = if use_cal {
-                let v_dc = vld1q_f32(det_cal.as_ptr().add(base));
-                let v_sc = vld1q_f32(slot_cal.as_ptr().add(base));
-                let valid = vandq_u32(vcgtq_f32(v_dc, v_zero), vcgtq_f32(v_sc, v_zero));
-                let diff = vmulq_f32(vabdq_f32(v_dc, v_sc), v_inv_cal);
-                let zn = vmulq_f32(vminq_f32(diff, v_2_5), v_0_4);
-                vbslq_f32(valid, vmulq_f32(zn, zn), v_zero)
-            } else {
-                v_zero
-            };
-
-            let r = vfmsq_f32(vfmsq_f32(v_1_0, v_0_35, geom), v_0_30, cal_norm2);
-            let rew = vmaxq_f32(r, v_0_1);
-            if let Some(buf) = out_rew.as_deref_mut() {
-                vst1q_f32(buf.as_mut_ptr().add(base), rew);
-            }
-            v_mlesac = vaddq_f32(v_mlesac, rew);
-            v_res = vaddq_f32(v_res, v_err2);
-        }
-
-        let mut mlesac = hsum_f32_f64_neon(v_mlesac);
-        let mut res_sum = hsum_f32_f64_neon(v_res);
-        let rem = chunks * 4;
-        if rem < len {
-            let tail_buf = out_rew.map(|b| &mut b[rem..]);
-            let (tm, tr) = score_mlesac_residuals_scalar(
-                &ds[rem..],
-                &dn[rem..],
-                &det_cal[rem..],
-                &slot_cal[rem..],
-                inv_tol2,
-                inv_max_n2,
-                inv_cal_sigma,
-                tail_buf,
-            );
-            mlesac += tm;
-            res_sum += tr;
-        }
-        (mlesac, res_sum)
-    }
-
-    pub(crate) unsafe fn normalize_segments_neon(
-        dx: &[f64],
-        dy: &[f64],
-        out_len: &mut [f64],
-        out_tx: &mut [f64],
-        out_ty: &mut [f64],
-    ) {
-        let len = dx.len();
-        assert_eq!(dy.len(), len);
-        assert_eq!(out_len.len(), len);
-        assert_eq!(out_tx.len(), len);
-        assert_eq!(out_ty.len(), len);
-        let chunks = len / 2;
-        for c in 0..chunks {
-            let base = c * 2;
-            // SAFETY: `base + 2 <= len`.
-            let vdx = vld1q_f64(dx.as_ptr().add(base));
-            let vdy = vld1q_f64(dy.as_ptr().add(base));
-            let vlen = vsqrtq_f64(vfmaq_f64(vmulq_f64(vdy, vdy), vdx, vdx));
-            vst1q_f64(out_len.as_mut_ptr().add(base), vlen);
-            vst1q_f64(out_tx.as_mut_ptr().add(base), vdivq_f64(vdx, vlen));
-            vst1q_f64(out_ty.as_mut_ptr().add(base), vdivq_f64(vdy, vlen));
-        }
-        for i in (chunks * 2)..len {
-            let l = libm::sqrt(dx[i] * dx[i] + dy[i] * dy[i]);
-            out_len[i] = l;
-            out_tx[i] = dx[i] / l;
-            out_ty[i] = dy[i] / l;
-        }
-    }
-
     pub(crate) unsafe fn sum_w2_neon(weights: &[f32]) -> f64 {
         let len = weights.len();
         let chunks = len / 4;
@@ -3676,7 +2936,7 @@ mod neon {
 }
 
 // ---------------------------------------------------------------------------
-// WASM32 SIMD128 kernels (4-wide f32, 2-wide f64)
+// WASM32 SIMD128 kernels (4-particle-parallel f32, 2-wide f64)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -3684,12 +2944,12 @@ mod wasm128 {
     use core::arch::wasm32::*;
 
     use super::{
-        count_line_inliers_scalar, predict_particles_scalar, project_affine_f64_scalar,
-        resolve_dominant_row, score_mlesac_residuals_scalar,
+        count_line_inliers_scalar, eval_particles_dilated_scalar, predict_particles_scalar,
+        resolve_dominant_row,
     };
-    use crate::math::{fast_exp_neg_f32, fast_sqrt_f32, wrap_angle_f32};
+    use crate::math::{fast_exp_neg_f32, wrap_angle_f32};
     use crate::seetree::{
-        CellSpan, GridCellBlock8, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
+        huber_nll_f32, GridSlot, MatchParams, ValidObs, HALF_HUBER_DELTA_F32, HUBER_DELTA_F32,
         NO_ROW,
     };
     use crate::types::Particle;
@@ -3784,136 +3044,6 @@ mod wasm128 {
         v128_and(f32x4_mul(p, pow2), valid)
     }
 
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn score_blocks_caliper_wasm_inner(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = f32x4_splat(wx);
-        let v_wy = f32x4_splat(wy);
-        let v_obs_cal = f32x4_splat(obs_cal);
-        let v_max_d2 = f32x4_splat(mp.max_dist_sq);
-        let v_huber_sq = f32x4_splat(mp.huber_pos_sq);
-        let v_half_inv_sp2 = f32x4_splat(0.5 * mp.inv_sigma_pos2);
-        let v_inv_sp = f32x4_splat(mp.inv_sigma_pos);
-        let v_inv_sw = f32x4_splat(mp.inv_sigma_width);
-        let v_huber_delta = f32x4_splat(HUBER_DELTA_F32);
-        let v_half_huber = f32x4_splat(HALF_HUBER_DELTA_F32);
-        let v_half = f32x4_splat(0.5_f32);
-        let v_zero = f32x4_splat(0.0_f32);
-
-        let mut best_nll = best.0;
-        let mut best_row = best.1;
-        let mut best_d2 = best.2;
-        let mut rem = slot_count;
-
-        for blk in blocks {
-            let halves = if rem > 4 { 2usize } else { 1usize };
-            rem = rem.saturating_sub(8);
-            for h in 0..halves {
-                let off = h * 4;
-                // SAFETY: `off` is 0 or 4 inside `[f32; 8]`.
-                let dx = f32x4_sub(v_wx, v128_load(blk.xs.as_ptr().add(off).cast()));
-                let dy = f32x4_sub(v_wy, v128_load(blk.ys.as_ptr().add(off).cast()));
-                let v_d2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
-                let in_range = f32x4_le(v_d2, v_max_d2);
-                if !v128_any_true(in_range) {
-                    continue;
-                }
-
-                let quad = f32x4_mul(v_d2, v_half_inv_sp2);
-                let gt_huber = f32x4_gt(v_d2, v_huber_sq);
-                let nll_pos = if v128_any_true(v128_and(in_range, gt_huber)) {
-                    let lin = f32x4_mul(
-                        v_huber_delta,
-                        f32x4_sub(f32x4_mul(f32x4_sqrt(v_d2), v_inv_sp), v_half_huber),
-                    );
-                    v128_bitselect(lin, quad, gt_huber)
-                } else {
-                    quad
-                };
-
-                let v_cal = v128_load(blk.cals.as_ptr().add(off).cast());
-                let has_prior = f32x4_gt(v_cal, v_zero);
-                let ar = f32x4_mul(f32x4_abs(f32x4_sub(v_obs_cal, v_cal)), v_inv_sw);
-                let w_quad = f32x4_mul(v_half, f32x4_mul(ar, ar));
-                let w_lin = f32x4_mul(v_huber_delta, f32x4_sub(ar, v_half_huber));
-                let w_huber = v128_bitselect(w_lin, w_quad, f32x4_gt(ar, v_huber_delta));
-                let nll_w = v128_bitselect(w_huber, v_half, has_prior);
-
-                let v_best = f32x4_splat(best_nll);
-                let v_nll = v128_bitselect(f32x4_add(nll_pos, nll_w), v_best, in_range);
-                let block_min = hmin_f32x4(v_nll);
-                if block_min < best_nll {
-                    let eq_mask = i32x4_bitmask(f32x4_eq(v_nll, f32x4_splat(block_min))) as u32;
-                    let lane = eq_mask.trailing_zeros() as usize;
-                    if lane < 4 {
-                        let mut d2_arr = [0.0_f32; 4];
-                        v128_store(d2_arr.as_mut_ptr().cast(), v_d2);
-                        best_nll = block_min;
-                        best_row = blk.row_ids[off + lane];
-                        best_d2 = d2_arr[lane];
-                    }
-                }
-            }
-        }
-        *best = (best_nll, best_row, best_d2);
-    }
-
-    #[inline]
-    unsafe fn score_blocks_pos_only_wasm_inner(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        let v_wx = f32x4_splat(wx);
-        let v_wy = f32x4_splat(wy);
-        let mut best_local_d2 = best.2;
-        let mut found_row = best.1;
-        let mut rem = slot_count;
-
-        for blk in blocks {
-            let halves = if rem > 4 { 2usize } else { 1usize };
-            rem = rem.saturating_sub(8);
-            for h in 0..halves {
-                let off = h * 4;
-                // SAFETY: `off` is 0 or 4 inside `[f32; 8]`.
-                let dx = f32x4_sub(v_wx, v128_load(blk.xs.as_ptr().add(off).cast()));
-                let dy = f32x4_sub(v_wy, v128_load(blk.ys.as_ptr().add(off).cast()));
-                let v_d2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
-                let block_min_d2 = hmin_f32x4(v_d2);
-                if block_min_d2 < best_local_d2 {
-                    let eq_mask = i32x4_bitmask(f32x4_eq(v_d2, f32x4_splat(block_min_d2))) as u32;
-                    let lane = eq_mask.trailing_zeros() as usize;
-                    if lane < 4 {
-                        best_local_d2 = block_min_d2;
-                        found_row = blk.row_ids[off + lane];
-                    }
-                }
-            }
-        }
-        if found_row != best.1 || best_local_d2 < best.2 {
-            let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
-                0.5 * best_local_d2 * mp.inv_sigma_pos2
-            } else {
-                HUBER_DELTA_F32
-                    * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
-            };
-            if nll_pos < best.0 {
-                *best = (nll_pos, found_row, best_local_d2);
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn eval_particles_dilated_wasm(
         px_rel: &[f32],
@@ -3924,8 +3054,8 @@ mod wasm128 {
         nx: u32,
         ny: u32,
         inv_cell_m: f32,
-        cells: &[CellSpan],
-        blocks: &[GridCellBlock8],
+        offsets: &[u32],
+        slots: &[GridSlot],
         mp: &MatchParams,
         step_ll: &mut [f32],
         particle_row: &mut [u32],
@@ -3940,142 +3070,299 @@ mod wasm128 {
         assert_eq!(particle_row.len(), n);
         assert_eq!(particle_matches.len(), n);
         assert_eq!(particle_d2_sum.len(), n);
-        assert!(cells.len() >= (nx as usize).saturating_mul(ny as usize));
+        assert!(offsets.len() > (nx as usize).saturating_mul(ny as usize));
 
-        let nx_usize = nx as usize;
-        let mut min_ll = f32::INFINITY;
-        let mut max_ll = f32::NEG_INFINITY;
+        let v_inv_cell = f32x4_splat(inv_cell_m);
+        let v_nx = i32x4_splat(nx as i32);
+        let v_ny = i32x4_splat(ny as i32);
+        let v_ineg1 = i32x4_splat(-1);
+        let v_izero = i32x4_splat(0);
+        let v_ino_row = i32x4_splat(NO_ROW as i32);
+        let v_zero = f32x4_splat(0.0_f32);
+        let v_outlier_floor = f32x4_splat(mp.outlier_nll_floor);
+        let v_max_d2 = f32x4_splat(mp.max_dist_sq);
+        let v_huber_sq = f32x4_splat(mp.huber_pos_sq);
+        let v_half_inv_sp2 = f32x4_splat(0.5 * mp.inv_sigma_pos2);
+        let v_inv_sp = f32x4_splat(mp.inv_sigma_pos);
+        let v_huber_delta = f32x4_splat(HUBER_DELTA_F32);
+        let v_half_huber = f32x4_splat(HALF_HUBER_DELTA_F32);
 
-        for i in 0..n {
-            let px = px_rel[i];
-            let py = py_rel[i];
-            let c = cos_f32[i];
-            let s = sin_f32[i];
-            let mut ll = 0.0_f32;
-            let mut total_matches: u16 = 0;
-            let mut r0 = NO_ROW;
-            let mut c0: u16 = 0;
-            let mut d0 = 0.0_f32;
-            let mut r1 = NO_ROW;
-            let mut c1: u16 = 0;
-            let mut d1 = 0.0_f32;
-            let mut extra_rows: [(u32, u16, f32); 2] = [(NO_ROW, 0, 0.0); 2];
-            let mut extra_len = 0usize;
+        let mut v_min_ll = f32x4_splat(f32::INFINITY);
+        let mut v_max_ll = f32x4_splat(f32::NEG_INFINITY);
+
+        let chunks = n / 4;
+        for blk in 0..chunks {
+            let base = blk * 4;
+            // SAFETY: `base + 4 <= n`.
+            let v_px = v128_load(px_rel.as_ptr().add(base).cast());
+            let v_py = v128_load(py_rel.as_ptr().add(base).cast());
+            let v_c = v128_load(cos_f32.as_ptr().add(base).cast());
+            let v_s = v128_load(sin_f32.as_ptr().add(base).cast());
+
+            let mut v_ll = v_zero;
+            let mut v_matches = v_izero;
+            let mut v_r0 = v_ino_row;
+            let mut v_c0 = v_izero;
+            let mut v_d0 = v_zero;
+            let mut v_r1 = v_ino_row;
+            let mut v_c1 = v_izero;
+            let mut v_d1 = v_zero;
+            let mut extra_rows: [[(u32, u16, f32); 2]; 4] = [[(NO_ROW, 0, 0.0); 2]; 4];
+            let mut extra_len = [0usize; 4];
 
             for obs in obs_slice {
-                let wx = px + c * obs.x_m - s * obs.y_m;
-                let wy = py + s * obs.x_m + c * obs.y_m;
-                let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+                let v_ox = f32x4_splat(obs.x_m);
+                let v_oy = f32x4_splat(obs.y_m);
+                let v_wx = f32x4_add(v_px, f32x4_sub(f32x4_mul(v_c, v_ox), f32x4_mul(v_s, v_oy)));
+                let v_wy = f32x4_add(v_py, f32x4_add(f32x4_mul(v_s, v_ox), f32x4_mul(v_c, v_oy)));
 
-                if wx >= 0.0 && wy >= 0.0 {
-                    let cx = (wx * inv_cell_m) as u32;
-                    let cy = (wy * inv_cell_m) as u32;
-                    if cx < nx && cy < ny {
-                        let span = cells[(cy as usize) * nx_usize + (cx as usize)];
-                        if span.slot_count > 0 {
-                            let b_start = span.block_start as usize;
-                            let b_count = (span.slot_count as usize).div_ceil(8);
-                            let slice = &blocks[b_start..b_start + b_count];
-                            if obs.has_caliper {
-                                score_blocks_caliper_wasm_inner(
-                                    slice,
-                                    span.slot_count as usize,
-                                    wx,
-                                    wy,
-                                    obs.caliper_m,
-                                    mp,
-                                    &mut best,
-                                );
-                            } else {
-                                score_blocks_pos_only_wasm_inner(
-                                    slice,
-                                    span.slot_count as usize,
-                                    wx,
-                                    wy,
-                                    mp,
-                                    &mut best,
-                                );
+                let v_cx = i32x4_trunc_sat_f32x4(f32x4_floor(f32x4_mul(v_wx, v_inv_cell)));
+                let v_cy = i32x4_trunc_sat_f32x4(f32x4_floor(f32x4_mul(v_wy, v_inv_cell)));
+                let in_bounds = v128_and(
+                    v128_and(i32x4_gt(v_cx, v_ineg1), i32x4_lt(v_cx, v_nx)),
+                    v128_and(i32x4_gt(v_cy, v_ineg1), i32x4_lt(v_cy, v_ny)),
+                );
+                let valid_bits = i32x4_bitmask(in_bounds) as u32;
+
+                let mut v_best_nll = v_outlier_floor;
+                let mut v_best_row = v_ino_row;
+                let mut v_best_d2 = v_max_d2;
+
+                if valid_bits != 0 {
+                    let v_cid = v128_bitselect(
+                        i32x4_add(i32x4_mul(v_cy, v_nx), v_cx),
+                        v_ineg1,
+                        in_bounds,
+                    );
+                    let mut cid_arr = [0i32; 4];
+                    v128_store(cid_arr.as_mut_ptr().cast(), v_cid);
+                    let mut done_mask = (!valid_bits) & 0xF;
+
+                    while done_mask != 0xF {
+                        let first = (!done_mask).trailing_zeros() as usize;
+                        let cid = cid_arr[first];
+                        let lane_mask = i32x4_eq(v_cid, i32x4_splat(cid));
+                        done_mask |= i32x4_bitmask(lane_mask) as u32;
+
+                        let cell_idx = cid as usize;
+                        let start = offsets[cell_idx] as usize;
+                        let end = offsets[cell_idx + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+
+                        if obs.has_caliper {
+                            for slot in &slots[start..end] {
+                                let dx = f32x4_sub(v_wx, f32x4_splat(slot.x_rel));
+                                let dy = f32x4_sub(v_wy, f32x4_splat(slot.y_rel));
+                                let d2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
+                                let active = v128_and(lane_mask, f32x4_le(d2, v_max_d2));
+                                if !v128_any_true(active) {
+                                    continue;
+                                }
+                                let nll_w = if slot.prior_caliper_m > 0.0 {
+                                    huber_nll_f32(
+                                        (obs.caliper_m - slot.prior_caliper_m) * mp.inv_sigma_width,
+                                    )
+                                } else {
+                                    0.5
+                                };
+                                let quad = f32x4_mul(d2, v_half_inv_sp2);
+                                let gt_huber = f32x4_gt(d2, v_huber_sq);
+                                let nll_pos = if v128_any_true(v128_and(active, gt_huber)) {
+                                    let lin = f32x4_mul(
+                                        v_huber_delta,
+                                        f32x4_sub(f32x4_mul(f32x4_sqrt(d2), v_inv_sp), v_half_huber),
+                                    );
+                                    v128_bitselect(lin, quad, gt_huber)
+                                } else {
+                                    quad
+                                };
+                                let nll = f32x4_add(nll_pos, f32x4_splat(nll_w));
+                                let better = v128_and(active, f32x4_lt(nll, v_best_nll));
+                                if v128_any_true(better) {
+                                    v_best_nll = v128_bitselect(nll, v_best_nll, better);
+                                    v_best_d2 = v128_bitselect(d2, v_best_d2, better);
+                                    v_best_row = v128_bitselect(
+                                        i32x4_splat(slot.row_id as i32),
+                                        v_best_row,
+                                        better,
+                                    );
+                                }
+                            }
+                        } else {
+                            let mut cell_d2 = v_best_d2;
+                            let mut cell_row = v_best_row;
+                            let mut any_hit = false;
+                            for slot in &slots[start..end] {
+                                let dx = f32x4_sub(v_wx, f32x4_splat(slot.x_rel));
+                                let dy = f32x4_sub(v_wy, f32x4_splat(slot.y_rel));
+                                let d2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
+                                let better = v128_and(lane_mask, f32x4_lt(d2, cell_d2));
+                                if v128_any_true(better) {
+                                    any_hit = true;
+                                    cell_d2 = v128_bitselect(d2, cell_d2, better);
+                                    cell_row = v128_bitselect(
+                                        i32x4_splat(slot.row_id as i32),
+                                        cell_row,
+                                        better,
+                                    );
+                                }
+                            }
+                            if any_hit {
+                                let quad = f32x4_mul(cell_d2, v_half_inv_sp2);
+                                let gt_huber = f32x4_gt(cell_d2, v_huber_sq);
+                                let nll_pos = if v128_any_true(v128_and(lane_mask, gt_huber)) {
+                                    let lin = f32x4_mul(
+                                        v_huber_delta,
+                                        f32x4_sub(
+                                            f32x4_mul(f32x4_sqrt(cell_d2), v_inv_sp),
+                                            v_half_huber,
+                                        ),
+                                    );
+                                    v128_bitselect(lin, quad, gt_huber)
+                                } else {
+                                    quad
+                                };
+                                let better = v128_and(lane_mask, f32x4_lt(nll_pos, v_best_nll));
+                                if v128_any_true(better) {
+                                    v_best_nll = v128_bitselect(nll_pos, v_best_nll, better);
+                                    v_best_d2 = v128_bitselect(cell_d2, v_best_d2, better);
+                                    v_best_row = v128_bitselect(cell_row, v_best_row, better);
+                                }
                             }
                         }
                     }
                 }
 
-                ll -= obs.conf_weight * best.0;
-                let matched_row = best.1;
-                if matched_row != NO_ROW {
-                    let d2 = best.2;
-                    total_matches = total_matches.saturating_add(1);
-                    if r0 == matched_row {
-                        c0 = c0.saturating_add(1);
-                        d0 += d2;
-                    } else if r0 == NO_ROW {
-                        r0 = matched_row;
-                        c0 = 1;
-                        d0 = d2;
-                    } else if r1 == matched_row {
-                        c1 = c1.saturating_add(1);
-                        d1 += d2;
-                    } else if r1 == NO_ROW {
-                        r1 = matched_row;
-                        c1 = 1;
-                        d1 = d2;
-                    } else {
-                        let mut found = false;
-                        for entry in &mut extra_rows[..extra_len] {
-                            if entry.0 == matched_row {
-                                entry.1 = entry.1.saturating_add(1);
-                                entry.2 += d2;
-                                found = true;
-                                break;
+                v_ll = f32x4_sub(v_ll, f32x4_mul(f32x4_splat(obs.conf_weight), v_best_nll));
+                let matched = v128_not(i32x4_eq(v_best_row, v_ino_row));
+                if v128_any_true(matched) {
+                    v_matches = i32x4_sub(v_matches, matched);
+                    let eq_r0 = v128_and(matched, i32x4_eq(v_best_row, v_r0));
+                    let set_r0 = v128_and(matched, i32x4_eq(v_r0, v_ino_row));
+                    let hit_r0 = v128_or(eq_r0, set_r0);
+                    v_r0 = v128_bitselect(v_best_row, v_r0, set_r0);
+                    v_c0 = i32x4_sub(v_c0, hit_r0);
+                    v_d0 = f32x4_add(v_d0, v128_and(hit_r0, v_best_d2));
+
+                    let rem1 = v128_andnot(matched, hit_r0);
+                    if v128_any_true(rem1) {
+                        let eq_r1 = v128_and(rem1, i32x4_eq(v_best_row, v_r1));
+                        let set_r1 = v128_and(rem1, i32x4_eq(v_r1, v_ino_row));
+                        let hit_r1 = v128_or(eq_r1, set_r1);
+                        v_r1 = v128_bitselect(v_best_row, v_r1, set_r1);
+                        v_c1 = i32x4_sub(v_c1, hit_r1);
+                        v_d1 = f32x4_add(v_d1, v128_and(hit_r1, v_best_d2));
+
+                        let rem2 = v128_andnot(rem1, hit_r1);
+                        let mut rem2_bits = i32x4_bitmask(rem2) as u32;
+                        if rem2_bits != 0 {
+                            let mut row_a = [0u32; 4];
+                            let mut d2_a = [0.0_f32; 4];
+                            v128_store(row_a.as_mut_ptr().cast(), v_best_row);
+                            v128_store(d2_a.as_mut_ptr().cast(), v_best_d2);
+                            while rem2_bits != 0 {
+                                let k = rem2_bits.trailing_zeros() as usize;
+                                rem2_bits &= rem2_bits - 1;
+                                let rid = row_a[k];
+                                let d2 = d2_a[k];
+                                let elen = &mut extra_len[k];
+                                let mut found = false;
+                                for entry in &mut extra_rows[k][..*elen] {
+                                    if entry.0 == rid {
+                                        entry.1 = entry.1.saturating_add(1);
+                                        entry.2 += d2;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if !found && *elen < 2 {
+                                    extra_rows[k][*elen] = (rid, 1, d2);
+                                    *elen += 1;
+                                }
                             }
-                        }
-                        if !found && extra_len < extra_rows.len() {
-                            extra_rows[extra_len] = (matched_row, 1, d2);
-                            extra_len += 1;
                         }
                     }
                 }
             }
 
-            let (dom_row, dom_count, dom_d2) =
-                resolve_dominant_row(r0, c0, d0, r1, c1, d1, &extra_rows[..extra_len]);
-            step_ll[i] = ll;
-            particle_row[i] = dom_row;
-            particle_matches[i] = total_matches;
-            particle_d2_sum[i] = if dom_count > 0 {
-                dom_d2 / (dom_count as f32)
-            } else {
-                mp.max_dist_sq
-            };
-            if ll < min_ll {
-                min_ll = ll;
+            v128_store(step_ll.as_mut_ptr().add(base).cast(), v_ll);
+            v_min_ll = f32x4_min(v_min_ll, v_ll);
+            v_max_ll = f32x4_max(v_max_ll, v_ll);
+
+            let mut m_arr = [0i32; 4];
+            let mut r0_a = [0u32; 4];
+            let mut c0_a = [0i32; 4];
+            let mut d0_a = [0.0_f32; 4];
+            let mut r1_a = [0u32; 4];
+            let mut c1_a = [0i32; 4];
+            let mut d1_a = [0.0_f32; 4];
+            v128_store(m_arr.as_mut_ptr().cast(), v_matches);
+            v128_store(r0_a.as_mut_ptr().cast(), v_r0);
+            v128_store(c0_a.as_mut_ptr().cast(), v_c0);
+            v128_store(d0_a.as_mut_ptr().cast(), v_d0);
+            v128_store(r1_a.as_mut_ptr().cast(), v_r1);
+            v128_store(c1_a.as_mut_ptr().cast(), v_c1);
+            v128_store(d1_a.as_mut_ptr().cast(), v_d1);
+            for k in 0..4 {
+                particle_matches[base + k] = m_arr[k].min(u16::MAX as i32) as u16;
+                let (dom_row, dom_count, dom_d2) = resolve_dominant_row(
+                    r0_a[k],
+                    c0_a[k].min(u16::MAX as i32) as u16,
+                    d0_a[k],
+                    r1_a[k],
+                    c1_a[k].min(u16::MAX as i32) as u16,
+                    d1_a[k],
+                    &extra_rows[k][..extra_len[k]],
+                );
+                particle_row[base + k] = dom_row;
+                particle_d2_sum[base + k] = if dom_count > 0 {
+                    dom_d2 / (dom_count as f32)
+                } else {
+                    mp.max_dist_sq
+                };
             }
-            if ll > max_ll {
-                max_ll = ll;
+        }
+
+        let mut min_ll = if chunks > 0 {
+            hmin_f32x4(v_min_ll)
+        } else {
+            f32::INFINITY
+        };
+        let mut max_ll = if chunks > 0 {
+            hmax_f32x4(v_max_ll)
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        let rem = chunks * 4;
+        if rem < n {
+            let (t_min, t_max) = eval_particles_dilated_scalar(
+                &px_rel[rem..],
+                &py_rel[rem..],
+                &cos_f32[rem..],
+                &sin_f32[rem..],
+                obs_slice,
+                nx,
+                ny,
+                inv_cell_m,
+                offsets,
+                slots,
+                mp,
+                &mut step_ll[rem..],
+                &mut particle_row[rem..],
+                &mut particle_matches[rem..],
+                &mut particle_d2_sum[rem..],
+            );
+            if t_min < min_ll {
+                min_ll = t_min;
+            }
+            if t_max > max_ll {
+                max_ll = t_max;
             }
         }
         (min_ll, max_ll)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn eval_blocks_single_obs_wasm(
-        blocks: &[GridCellBlock8],
-        slot_count: usize,
-        wx: f32,
-        wy: f32,
-        obs_cal: f32,
-        has_cal: bool,
-        mp: &MatchParams,
-        best: &mut (f32, u32, f32),
-    ) {
-        if blocks.is_empty() || slot_count == 0 {
-            return;
-        }
-        if has_cal {
-            score_blocks_caliper_wasm_inner(blocks, slot_count, wx, wy, obs_cal, mp, best);
-        } else {
-            score_blocks_pos_only_wasm_inner(blocks, slot_count, wx, wy, mp, best);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4323,51 +3610,6 @@ mod wasm128 {
         (xm, ym, theta_mean, vx, vy, vt)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn project_affine_f64_wasm(
-        xs: &[f64],
-        ys: &[f64],
-        a_ux: f64,
-        a_uy: f64,
-        b_u: f64,
-        b_n: f64,
-        out_s: &mut [f64],
-        out_n: &mut [f64],
-    ) {
-        let n = xs.len();
-        assert_eq!(ys.len(), n);
-        assert_eq!(out_s.len(), n);
-        assert_eq!(out_n.len(), n);
-        let v_aux = f64x2_splat(a_ux);
-        let v_auy = f64x2_splat(a_uy);
-        let v_bu = f64x2_splat(b_u);
-        let v_bn = f64x2_splat(b_n);
-        let chunks = n / 2;
-        for c in 0..chunks {
-            let base = c * 2;
-            // SAFETY: `base + 2 <= n`.
-            let vx = v128_load(xs.as_ptr().add(base).cast());
-            let vy = v128_load(ys.as_ptr().add(base).cast());
-            let vs = f64x2_add(f64x2_add(f64x2_mul(v_aux, vx), f64x2_mul(v_auy, vy)), v_bu);
-            let vn = f64x2_add(f64x2_sub(f64x2_mul(v_aux, vy), f64x2_mul(v_auy, vx)), v_bn);
-            v128_store(out_s.as_mut_ptr().add(base).cast(), vs);
-            v128_store(out_n.as_mut_ptr().add(base).cast(), vn);
-        }
-        let rem = chunks * 2;
-        if rem < n {
-            project_affine_f64_scalar(
-                &xs[rem..],
-                &ys[rem..],
-                a_ux,
-                a_uy,
-                b_u,
-                b_n,
-                &mut out_s[rem..],
-                &mut out_n[rem..],
-            );
-        }
-    }
-
     pub(crate) unsafe fn count_line_inliers_wasm(
         s: &[f32],
         n: &[f32],
@@ -4395,126 +3637,6 @@ mod wasm128 {
             count += count_line_inliers_scalar(&s[rem..], &n[rem..], slope, intercept, tol);
         }
         count
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn score_mlesac_residuals_wasm(
-        ds: &[f32],
-        dn: &[f32],
-        det_cal: &[f32],
-        slot_cal: &[f32],
-        inv_tol2: f32,
-        inv_max_n2: f32,
-        inv_cal_sigma: f32,
-        mut out_rew: Option<&mut [f32]>,
-    ) -> (f64, f64) {
-        let len = ds.len();
-        assert_eq!(dn.len(), len);
-        assert_eq!(det_cal.len(), len);
-        assert_eq!(slot_cal.len(), len);
-        if let Some(buf) = out_rew.as_deref() {
-            assert_eq!(buf.len(), len);
-        }
-        let v_inv_tol2 = f32x4_splat(inv_tol2);
-        let v_inv_n2 = f32x4_splat(inv_max_n2);
-        let v_inv_cal = f32x4_splat(inv_cal_sigma);
-        let v_1_5 = f32x4_splat(1.5_f32);
-        let v_2_5 = f32x4_splat(2.5_f32);
-        let v_0_4 = f32x4_splat(0.4_f32);
-        let v_0_35 = f32x4_splat(0.35_f32);
-        let v_0_30 = f32x4_splat(0.30_f32);
-        let v_1_0 = f32x4_splat(1.0_f32);
-        let v_0_1 = f32x4_splat(0.1_f32);
-        let v_zero = f32x4_splat(0.0_f32);
-        let use_cal = inv_cal_sigma > 0.0;
-
-        let chunks = len / 4;
-        let mut v_mlesac = f32x4_splat(0.0_f32);
-        let mut v_res = f32x4_splat(0.0_f32);
-        for c in 0..chunks {
-            let base = c * 4;
-            // SAFETY: `base + 4 <= len`.
-            let v_ds = v128_load(ds.as_ptr().add(base).cast());
-            let v_dn = v128_load(dn.as_ptr().add(base).cast());
-            let v_ds2 = f32x4_mul(v_ds, v_ds);
-            let v_dn2 = f32x4_mul(v_dn, v_dn);
-            let v_err2 = f32x4_add(v_ds2, v_dn2);
-            let g = f32x4_add(f32x4_mul(v_ds2, v_inv_tol2), f32x4_mul(v_dn2, v_inv_n2));
-            let geom = f32x4_min(g, v_1_5);
-
-            let cal_norm2 = if use_cal {
-                let v_dc = v128_load(det_cal.as_ptr().add(base).cast());
-                let v_sc = v128_load(slot_cal.as_ptr().add(base).cast());
-                let valid = v128_and(f32x4_gt(v_dc, v_zero), f32x4_gt(v_sc, v_zero));
-                let diff = f32x4_mul(f32x4_abs(f32x4_sub(v_dc, v_sc)), v_inv_cal);
-                let zn = f32x4_mul(f32x4_min(diff, v_2_5), v_0_4);
-                v128_and(f32x4_mul(zn, zn), valid)
-            } else {
-                v_zero
-            };
-
-            let r = f32x4_sub(
-                f32x4_sub(v_1_0, f32x4_mul(v_0_35, geom)),
-                f32x4_mul(v_0_30, cal_norm2),
-            );
-            let rew = f32x4_max(r, v_0_1);
-            if let Some(buf) = out_rew.as_deref_mut() {
-                v128_store(buf.as_mut_ptr().add(base).cast(), rew);
-            }
-            v_mlesac = f32x4_add(v_mlesac, rew);
-            v_res = f32x4_add(v_res, v_err2);
-        }
-
-        let mut mlesac = hsum_f32x4_f64(v_mlesac);
-        let mut res_sum = hsum_f32x4_f64(v_res);
-        let rem = chunks * 4;
-        if rem < len {
-            let tail_buf = out_rew.map(|b| &mut b[rem..]);
-            let (tm, tr) = score_mlesac_residuals_scalar(
-                &ds[rem..],
-                &dn[rem..],
-                &det_cal[rem..],
-                &slot_cal[rem..],
-                inv_tol2,
-                inv_max_n2,
-                inv_cal_sigma,
-                tail_buf,
-            );
-            mlesac += tm;
-            res_sum += tr;
-        }
-        (mlesac, res_sum)
-    }
-
-    pub(crate) unsafe fn normalize_segments_wasm(
-        dx: &[f64],
-        dy: &[f64],
-        out_len: &mut [f64],
-        out_tx: &mut [f64],
-        out_ty: &mut [f64],
-    ) {
-        let len = dx.len();
-        assert_eq!(dy.len(), len);
-        assert_eq!(out_len.len(), len);
-        assert_eq!(out_tx.len(), len);
-        assert_eq!(out_ty.len(), len);
-        let chunks = len / 2;
-        for c in 0..chunks {
-            let base = c * 2;
-            // SAFETY: `base + 2 <= len`.
-            let vdx = v128_load(dx.as_ptr().add(base).cast());
-            let vdy = v128_load(dy.as_ptr().add(base).cast());
-            let vlen = f64x2_sqrt(f64x2_add(f64x2_mul(vdx, vdx), f64x2_mul(vdy, vdy)));
-            v128_store(out_len.as_mut_ptr().add(base).cast(), vlen);
-            v128_store(out_tx.as_mut_ptr().add(base).cast(), f64x2_div(vdx, vlen));
-            v128_store(out_ty.as_mut_ptr().add(base).cast(), f64x2_div(vdy, vlen));
-        }
-        for i in (chunks * 2)..len {
-            let l = libm::sqrt(dx[i] * dx[i] + dy[i] * dy[i]);
-            out_len[i] = l;
-            out_tx[i] = dx[i] / l;
-            out_ty[i] = dy[i] / l;
-        }
     }
 
     pub(crate) unsafe fn sum_w2_wasm(weights: &[f32]) -> f64 {
@@ -4550,8 +3672,8 @@ pub(crate) fn eval_particles_dilated(
     nx: u32,
     ny: u32,
     inv_cell_m: f32,
-    cells: &[CellSpan],
-    blocks: &[GridCellBlock8],
+    offsets: &[u32],
+    slots: &[GridSlot],
     mp: &MatchParams,
     step_ll: &mut [f32],
     particle_row: &mut [u32],
@@ -4575,8 +3697,8 @@ pub(crate) fn eval_particles_dilated(
                     nx,
                     ny,
                     inv_cell_m,
-                    cells,
-                    blocks,
+                    offsets,
+                    slots,
                     mp,
                     step_ll,
                     particle_row,
@@ -4601,8 +3723,8 @@ pub(crate) fn eval_particles_dilated(
                     nx,
                     ny,
                     inv_cell_m,
-                    cells,
-                    blocks,
+                    offsets,
+                    slots,
                     mp,
                     step_ll,
                     particle_row,
@@ -4624,8 +3746,8 @@ pub(crate) fn eval_particles_dilated(
                     nx,
                     ny,
                     inv_cell_m,
-                    cells,
-                    blocks,
+                    offsets,
+                    slots,
                     mp,
                     step_ll,
                     particle_row,
@@ -4647,8 +3769,8 @@ pub(crate) fn eval_particles_dilated(
                     nx,
                     ny,
                     inv_cell_m,
-                    cells,
-                    blocks,
+                    offsets,
+                    slots,
                     mp,
                     step_ll,
                     particle_row,
@@ -4666,78 +3788,14 @@ pub(crate) fn eval_particles_dilated(
             nx,
             ny,
             inv_cell_m,
-            cells,
-            blocks,
+            offsets,
+            slots,
             mp,
             step_ll,
             particle_row,
             particle_matches,
             particle_d2_sum,
         ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_blocks_single_obs(
-    blocks: &[GridCellBlock8],
-    slot_count: usize,
-    wx: f32,
-    wy: f32,
-    obs_cal: f32,
-    has_cal: bool,
-    mp: &MatchParams,
-    best: &mut (f32, u32, f32),
-) {
-    match detect_backend() {
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", all(target_feature = "avx2", target_feature = "fma"))
-        ))]
-        Backend::Avx2Fma => {
-            // SAFETY: `detect_backend()` verified AVX2 and FMA support.
-            unsafe {
-                avx2::eval_blocks_single_obs_avx2(
-                    blocks, slot_count, wx, wy, obs_cal, has_cal, mp, best,
-                )
-            }
-        }
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", target_feature = "sse4.1")
-        ))]
-        Backend::Sse41 => {
-            // SAFETY: `detect_backend()` verified SSE4.1 support.
-            unsafe {
-                sse41::eval_blocks_single_obs_sse41(
-                    blocks, slot_count, wx, wy, obs_cal, has_cal, mp, best,
-                )
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Backend::Neon => {
-            // SAFETY: Compiled for `aarch64` with NEON enabled.
-            unsafe {
-                neon::eval_blocks_single_obs_neon(
-                    blocks, slot_count, wx, wy, obs_cal, has_cal, mp, best,
-                )
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Backend::WasmSimd128 => {
-            // SAFETY: Compiled for `wasm32` with `simd128` enabled.
-            unsafe {
-                wasm128::eval_blocks_single_obs_wasm(
-                    blocks, slot_count, wx, wy, obs_cal, has_cal, mp, best,
-                )
-            }
-        }
-        Backend::Scalar => {
-            if has_cal {
-                eval_blocks_caliper_scalar(blocks, slot_count, wx, wy, obs_cal, mp, best);
-            } else {
-                eval_blocks_pos_only_scalar(blocks, slot_count, wx, wy, mp, best);
-            }
-        }
     }
 }
 
@@ -4913,58 +3971,6 @@ pub(crate) fn compute_estimate_moments(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project_affine_f64_batch(
-    xs: &[f64],
-    ys: &[f64],
-    a_ux: f64,
-    a_uy: f64,
-    b_u: f64,
-    b_n: f64,
-    out_s: &mut [f64],
-    out_n: &mut [f64],
-) {
-    match detect_backend() {
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", all(target_feature = "avx2", target_feature = "fma"))
-        ))]
-        Backend::Avx2Fma => {
-            // SAFETY: `detect_backend()` verified AVX2 and FMA support.
-            unsafe {
-                avx2::project_affine_f64_avx2(xs, ys, a_ux, a_uy, b_u, b_n, out_s, out_n);
-            }
-        }
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", target_feature = "sse4.1")
-        ))]
-        Backend::Sse41 => {
-            // SAFETY: `detect_backend()` verified SSE4.1 support.
-            unsafe {
-                sse41::project_affine_f64_sse41(xs, ys, a_ux, a_uy, b_u, b_n, out_s, out_n);
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Backend::Neon => {
-            // SAFETY: Compiled for `aarch64` with NEON enabled.
-            unsafe {
-                neon::project_affine_f64_neon(xs, ys, a_ux, a_uy, b_u, b_n, out_s, out_n);
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Backend::WasmSimd128 => {
-            // SAFETY: Compiled for `wasm32` with `simd128` enabled.
-            unsafe {
-                wasm128::project_affine_f64_wasm(xs, ys, a_ux, a_uy, b_u, b_n, out_s, out_n);
-            }
-        }
-        Backend::Scalar => {
-            project_affine_f64_scalar(xs, ys, a_ux, a_uy, b_u, b_n, out_s, out_n);
-        }
-    }
-}
-
 pub(crate) fn count_line_inliers_f32(
     s: &[f32],
     n: &[f32],
@@ -5003,139 +4009,6 @@ pub(crate) fn count_line_inliers_f32(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn score_mlesac_residuals_f32(
-    ds: &[f32],
-    dn: &[f32],
-    det_cal: &[f32],
-    slot_cal: &[f32],
-    inv_tol2: f32,
-    inv_max_n2: f32,
-    inv_cal_sigma: f32,
-    out_rew: Option<&mut [f32]>,
-) -> (f64, f64) {
-    match detect_backend() {
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", all(target_feature = "avx2", target_feature = "fma"))
-        ))]
-        Backend::Avx2Fma => {
-            // SAFETY: `detect_backend()` verified AVX2 and FMA support.
-            unsafe {
-                avx2::score_mlesac_residuals_avx2(
-                    ds,
-                    dn,
-                    det_cal,
-                    slot_cal,
-                    inv_tol2,
-                    inv_max_n2,
-                    inv_cal_sigma,
-                    out_rew,
-                )
-            }
-        }
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", target_feature = "sse4.1")
-        ))]
-        Backend::Sse41 => {
-            // SAFETY: `detect_backend()` verified SSE4.1 support.
-            unsafe {
-                sse41::score_mlesac_residuals_sse41(
-                    ds,
-                    dn,
-                    det_cal,
-                    slot_cal,
-                    inv_tol2,
-                    inv_max_n2,
-                    inv_cal_sigma,
-                    out_rew,
-                )
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Backend::Neon => {
-            // SAFETY: Compiled for `aarch64` with NEON enabled.
-            unsafe {
-                neon::score_mlesac_residuals_neon(
-                    ds,
-                    dn,
-                    det_cal,
-                    slot_cal,
-                    inv_tol2,
-                    inv_max_n2,
-                    inv_cal_sigma,
-                    out_rew,
-                )
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Backend::WasmSimd128 => {
-            // SAFETY: Compiled for `wasm32` with `simd128` enabled.
-            unsafe {
-                wasm128::score_mlesac_residuals_wasm(
-                    ds,
-                    dn,
-                    det_cal,
-                    slot_cal,
-                    inv_tol2,
-                    inv_max_n2,
-                    inv_cal_sigma,
-                    out_rew,
-                )
-            }
-        }
-        Backend::Scalar => score_mlesac_residuals_scalar(
-            ds,
-            dn,
-            det_cal,
-            slot_cal,
-            inv_tol2,
-            inv_max_n2,
-            inv_cal_sigma,
-            out_rew,
-        ),
-    }
-}
-
-pub(crate) fn normalize_segments_f64(
-    dx: &[f64],
-    dy: &[f64],
-    out_len: &mut [f64],
-    out_tx: &mut [f64],
-    out_ty: &mut [f64],
-) {
-    match detect_backend() {
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", all(target_feature = "avx2", target_feature = "fma"))
-        ))]
-        Backend::Avx2Fma => {
-            // SAFETY: `detect_backend()` verified AVX2 and FMA support.
-            unsafe { avx2::normalize_segments_avx2(dx, dy, out_len, out_tx, out_ty) }
-        }
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(feature = "std", target_feature = "sse4.1")
-        ))]
-        Backend::Sse41 => {
-            // SAFETY: `detect_backend()` verified SSE4.1 support.
-            unsafe { sse41::normalize_segments_sse41(dx, dy, out_len, out_tx, out_ty) }
-        }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Backend::Neon => {
-            // SAFETY: Compiled for `aarch64` with NEON enabled.
-            unsafe { neon::normalize_segments_neon(dx, dy, out_len, out_tx, out_ty) }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Backend::WasmSimd128 => {
-            // SAFETY: Compiled for `wasm32` with `simd128` enabled.
-            unsafe { wasm128::normalize_segments_wasm(dx, dy, out_len, out_tx, out_ty) }
-        }
-        Backend::Scalar => normalize_segments_scalar(dx, dy, out_len, out_tx, out_ty),
-    }
-}
-
 pub(crate) fn sum_w2_f32(weights: &[f32]) -> f64 {
     match detect_backend() {
         #[cfg(all(
@@ -5171,22 +4044,9 @@ pub(crate) fn sum_w2_f32(weights: &[f32]) -> f64 {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::seetree::PAD_COORD_F32;
 
     #[test]
     fn simd_kernels_match_scalar_reference() {
-        // Test project_affine_f64_batch
-        let xs: alloc::vec::Vec<f64> = (0..19).map(|i| 100.0 + i as f64 * 0.9).collect();
-        let ys: alloc::vec::Vec<f64> = (0..19).map(|i| -50.0 + (i as f64 * 0.13).sin()).collect();
-        let (mut s_simd, mut n_simd) = (alloc::vec![0.0; 19], alloc::vec![0.0; 19]);
-        let (mut s_ref, mut n_ref) = (alloc::vec![0.0; 19], alloc::vec![0.0; 19]);
-        project_affine_f64_batch(&xs, &ys, 0.999, 0.044, -99.5, 51.2, &mut s_simd, &mut n_simd);
-        project_affine_f64_scalar(&xs, &ys, 0.999, 0.044, -99.5, 51.2, &mut s_ref, &mut n_ref);
-        for i in 0..19 {
-            assert!((s_simd[i] - s_ref[i]).abs() < 1e-12);
-            assert!((n_simd[i] - n_ref[i]).abs() < 1e-12);
-        }
-
         // Test count_line_inliers_f32
         let sf: alloc::vec::Vec<f32> = (0..35).map(|i| i as f32 * 0.9).collect();
         let nf: alloc::vec::Vec<f32> = (0..35)
@@ -5196,39 +4056,6 @@ mod unit_tests {
             count_line_inliers_f32(&sf, &nf, 0.03, -0.4, 0.25),
             count_line_inliers_scalar(&sf, &nf, 0.03, -0.4, 0.25)
         );
-
-        // Test score_mlesac_residuals_f32
-        let ds: alloc::vec::Vec<f32> = (0..21).map(|i| -0.2 + i as f32 * 0.02).collect();
-        let dn: alloc::vec::Vec<f32> = (0..21).map(|i| -0.1 + i as f32 * 0.01).collect();
-        let dc: alloc::vec::Vec<f32> = (0..21).map(|i| 0.06 + (i % 4) as f32 * 0.02).collect();
-        let sc: alloc::vec::Vec<f32> = (0..21).map(|i| 0.07 + (i % 3) as f32 * 0.015).collect();
-        let mut rew_simd = alloc::vec![0.0_f32; 21];
-        let mut rew_ref = alloc::vec![0.0_f32; 21];
-        let (m1, r1) = score_mlesac_residuals_f32(
-            &ds,
-            &dn,
-            &dc,
-            &sc,
-            16.0,
-            1.777,
-            40.0,
-            Some(&mut rew_simd),
-        );
-        let (m2, r2) = score_mlesac_residuals_scalar(
-            &ds,
-            &dn,
-            &dc,
-            &sc,
-            16.0,
-            1.777,
-            40.0,
-            Some(&mut rew_ref),
-        );
-        assert!((m1 - m2).abs() < 1e-4);
-        assert!((r1 - r2).abs() < 1e-5);
-        for i in 0..21 {
-            assert!((rew_simd[i] - rew_ref[i]).abs() < 1e-5);
-        }
 
         // Test evaluate_tempered_weights
         let lw: alloc::vec::Vec<f32> = (0..37).map(|i| -0.1 * i as f32).collect();
@@ -5244,34 +4071,9 @@ mod unit_tests {
             assert!((w_simd[i] - w_ref[i]).abs() < 1e-5);
         }
 
-        // Test eval_blocks_single_obs on padded GridCellBlock8
-        let blk = GridCellBlock8 {
-            xs: [1.0, 2.0, 3.0, 1.15, 4.0, PAD_COORD_F32, PAD_COORD_F32, PAD_COORD_F32],
-            ys: [0.0, 0.1, -0.1, 0.05, 0.2, PAD_COORD_F32, PAD_COORD_F32, PAD_COORD_F32],
-            cals: [0.08, 0.12, 0.06, 0.09, 0.0, 0.0, 0.0, 0.0],
-            row_ids: [1, 2, 3, 4, 5, NO_ROW, NO_ROW, NO_ROW],
-        };
-        let mp = MatchParams {
-            max_dist_m: 0.75,
-            max_dist_sq: 0.75 * 0.75,
-            inv_sigma_pos: 1.0 / 0.18,
-            inv_sigma_pos2: 1.0 / (0.18 * 0.18),
-            huber_pos_sq: (2.5 * 0.18) * (2.5 * 0.18),
-            inv_sigma_width: 1.0 / 0.025,
-            outlier_nll_floor: 6.0,
-        };
-        let mut best_simd = (6.0_f32, NO_ROW, mp.max_dist_sq);
-        let mut best_ref = (6.0_f32, NO_ROW, mp.max_dist_sq);
-        eval_blocks_single_obs(&[blk], 5, 1.12, 0.04, 0.091, true, &mp, &mut best_simd);
-        eval_blocks_caliper_scalar(&[blk], 5, 1.12, 0.04, 0.091, &mp, &mut best_ref);
-        assert_eq!(best_simd.1, best_ref.1);
-        assert!((best_simd.0 - best_ref.0).abs() < 1e-5);
-        assert!((best_simd.2 - best_ref.2).abs() < 1e-5);
-
-        // Also test predict_particles_batch, eval_particles_dilated, compute_estimate_moments,
-        // normalize_segments_f64, and sum_w2_f32 against scalar reference.
+        // Test predict_particles_batch, compute_estimate_moments, sum_w2_f32
         let np = 37usize;
-        let mut xs_s: alloc::vec::Vec<f64> = (0..np).map(|i| 10.0 + i as f64 * 0.2).collect();
+        let mut xs_s: alloc::vec::Vec<f64> = (0..np).map(|i| 10.0 + i as f64 * 0.15).collect();
         let mut ys_s: alloc::vec::Vec<f64> = (0..np).map(|i| 2.0 + (i % 5) as f64 * 0.1).collect();
         let mut px_s: alloc::vec::Vec<f32> = xs_s.iter().map(|&x| (x - 5.0) as f32).collect();
         let mut py_s: alloc::vec::Vec<f32> = ys_s.iter().map(|&y| (y - 1.0) as f32).collect();
@@ -5311,12 +4113,8 @@ mod unit_tests {
             assert!((si_s[i] - si_r[i]).abs() < 1e-5);
         }
 
-        // Test compute_estimate_moments + sum_w2_f32
         let w_norm: alloc::vec::Vec<f32> = (0..np)
-            .map(|i| {
-                let raw = (i + 1) as f32;
-                raw / ((np * (np + 1)) as f32 * 0.5)
-            })
+            .map(|i| ((i + 1) as f32) / ((np * (np + 1)) as f32 * 0.5))
             .collect();
         let m_simd =
             compute_estimate_moments(&xs_s, &ys_s, &px_s, &py_s, &th_s, &co_s, &si_s, &w_norm, 5.0, 1.0);
@@ -5331,75 +4129,98 @@ mod unit_tests {
         assert!((m_simd.5 - m_ref.5).abs() < 1e-4);
         assert!((sum_w2_f32(&w_norm) - sum_w2_scalar(&w_norm)).abs() < 1e-6);
 
-        // Test eval_particles_dilated vs scalar
-        let cells = alloc::vec![
-            CellSpan { block_start: 0, slot_count: 5 };
-            16
+        // Test 8-particle-parallel (and SSE4.1 4-particle-parallel) eval_particles_dilated
+        // including multi-cell straddling, OOB particles, caliper + pos-only obs, and 3+ row IDs!
+        let slots = alloc::vec![
+            GridSlot { x_rel: 1.0, y_rel: 0.2, prior_caliper_m: 0.08, row_id: 1 },
+            GridSlot { x_rel: 2.0, y_rel: 0.1, prior_caliper_m: 0.11, row_id: 2 },
+            GridSlot { x_rel: 3.1, y_rel: 1.2, prior_caliper_m: 0.09, row_id: 3 },
+            GridSlot { x_rel: 4.5, y_rel: 1.5, prior_caliper_m: 0.0, row_id: 4 },
+            GridSlot { x_rel: 6.0, y_rel: 2.0, prior_caliper_m: 0.07, row_id: 5 },
         ];
+        // 4x4 grid with varied slot slices (some empty, some multi-slot).
+        let mut offsets = alloc::vec![0u32; 17];
+        for cell in 0..16usize {
+            let cnt = match cell % 4 {
+                0 => 0,
+                1 => 2,
+                2 => 3,
+                _ => 5,
+            };
+            offsets[cell + 1] = offsets[cell] + cnt;
+        }
+        let mut grid_slots = alloc::vec::Vec::new();
+        for cell in 0..16usize {
+            let cnt = (offsets[cell + 1] - offsets[cell]) as usize;
+            for k in 0..cnt {
+                grid_slots.push(slots[k % slots.len()]);
+            }
+        }
+        let mp = MatchParams {
+            max_dist_m: 0.75,
+            max_dist_sq: 0.75 * 0.75,
+            inv_sigma_pos: 1.0 / 0.18,
+            inv_sigma_pos2: 1.0 / (0.18 * 0.18),
+            huber_pos_sq: (2.5 * 0.18) * (2.5 * 0.18),
+            inv_sigma_width: 1.0 / 0.025,
+            outlier_nll_floor: 6.0,
+        };
         let obs = alloc::vec![
             ValidObs { x_m: 1.0, y_m: 0.2, caliper_m: 0.09, conf_weight: 0.95, has_caliper: true },
             ValidObs { x_m: 2.1, y_m: -0.1, caliper_m: 0.0, conf_weight: 0.85, has_caliper: false },
+            ValidObs { x_m: 0.5, y_m: 1.1, caliper_m: 0.11, conf_weight: 0.90, has_caliper: true },
         ];
+        // Put some particles out-of-bounds (< 0 and > grid) and others spanning multiple cells.
+        let mut px_t = alloc::vec![0.0_f32; np];
+        let mut py_t = alloc::vec![0.0_f32; np];
+        for i in 0..np {
+            px_t[i] = if i % 9 == 0 { -2.0 } else { (i as f32 * 0.31) % 7.5 };
+            py_t[i] = if i % 11 == 0 { 15.0 } else { (i as f32 * 0.19) % 3.5 };
+        }
         let (mut ll_s, mut ll_r) = (alloc::vec![0.0_f32; np], alloc::vec![0.0_f32; np]);
         let (mut rw_s, mut rw_r) = (alloc::vec![NO_ROW; np], alloc::vec![NO_ROW; np]);
         let (mut mt_s, mut mt_r) = (alloc::vec![0u16; np], alloc::vec![0u16; np]);
         let (mut d2_s, mut d2_r) = (alloc::vec![0.0_f32; np], alloc::vec![0.0_f32; np]);
+
         let mm_s = eval_particles_dilated(
-            &px_s, &py_s, &co_s, &si_s, &obs, 4, 4, 0.25, &cells, &[blk], &mp, &mut ll_s, &mut rw_s,
-            &mut mt_s, &mut d2_s,
+            &px_t, &py_t, &co_s, &si_s, &obs, 4, 4, 0.5, &offsets, &grid_slots, &mp, &mut ll_s,
+            &mut rw_s, &mut mt_s, &mut d2_s,
         );
         let mm_r = eval_particles_dilated_scalar(
-            &px_s, &py_s, &co_s, &si_s, &obs, 4, 4, 0.25, &cells, &[blk], &mp, &mut ll_r, &mut rw_r,
-            &mut mt_r, &mut d2_r,
+            &px_t, &py_t, &co_s, &si_s, &obs, 4, 4, 0.5, &offsets, &grid_slots, &mp, &mut ll_r,
+            &mut rw_r, &mut mt_r, &mut d2_r,
         );
         assert!((mm_s.0 - mm_r.0).abs() < 1e-4);
         assert!((mm_s.1 - mm_r.1).abs() < 1e-4);
         for i in 0..np {
-            assert!((ll_s[i] - ll_r[i]).abs() < 1e-4);
-            assert_eq!(rw_s[i], rw_r[i]);
-            assert_eq!(mt_s[i], mt_r[i]);
+            assert!((ll_s[i] - ll_r[i]).abs() < 1e-4, "ll mismatch at {i}: {} vs {}", ll_s[i], ll_r[i]);
+            assert_eq!(rw_s[i], rw_r[i], "row mismatch at {i}");
+            assert_eq!(mt_s[i], mt_r[i], "matches mismatch at {i}");
+            assert!((d2_s[i] - d2_r[i]).abs() < 1e-4, "d2 mismatch at {i}");
         }
 
-        // Test normalize_segments_f64 vs scalar
-        let seg_dx: alloc::vec::Vec<f64> = (1..15).map(|i| 0.8 + i as f64 * 0.05).collect();
-        let seg_dy: alloc::vec::Vec<f64> = (1..15).map(|i| -0.3 + i as f64 * 0.04).collect();
-        let (mut l_s, mut tx_s, mut ty_s) = (
-            alloc::vec![0.0; 14],
-            alloc::vec![0.0; 14],
-            alloc::vec![0.0; 14],
-        );
-        let (mut l_r, mut tx_r, mut ty_r) = (
-            alloc::vec![0.0; 14],
-            alloc::vec![0.0; 14],
-            alloc::vec![0.0; 14],
-        );
-        normalize_segments_f64(&seg_dx, &seg_dy, &mut l_s, &mut tx_s, &mut ty_s);
-        normalize_segments_scalar(&seg_dx, &seg_dy, &mut l_r, &mut tx_r, &mut ty_r);
-        for i in 0..14 {
-            assert!((l_s[i] - l_r[i]).abs() < 1e-12);
-            assert!((tx_s[i] - tx_r[i]).abs() < 1e-12);
-            assert!((ty_s[i] - ty_r[i]).abs() < 1e-12);
-        }
-
-        // Also test SSE4.1 explicitly against scalar on x86_64 with std.
+        // Explicitly verify SSE4.1 4-particle-parallel kernel against scalar on x86_64.
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
         if std::is_x86_feature_detected!("sse4.1") {
-            let mut best_sse = (6.0_f32, NO_ROW, mp.max_dist_sq);
+            let mut ll_sse = alloc::vec![0.0_f32; np];
+            let mut rw_sse = alloc::vec![NO_ROW; np];
+            let mut mt_sse = alloc::vec![0u16; np];
+            let mut d2_sse = alloc::vec![0.0_f32; np];
             // SAFETY: checked `sse4.1` above.
-            unsafe {
-                sse41::eval_blocks_single_obs_sse41(
-                    &[blk],
-                    5,
-                    1.12,
-                    0.04,
-                    0.091,
-                    true,
-                    &mp,
-                    &mut best_sse,
-                );
+            let mm_sse = unsafe {
+                sse41::eval_particles_dilated_sse41(
+                    &px_t, &py_t, &co_s, &si_s, &obs, 4, 4, 0.5, &offsets, &grid_slots, &mp,
+                    &mut ll_sse, &mut rw_sse, &mut mt_sse, &mut d2_sse,
+                )
+            };
+            assert!((mm_sse.0 - mm_r.0).abs() < 1e-4);
+            assert!((mm_sse.1 - mm_r.1).abs() < 1e-4);
+            for i in 0..np {
+                assert!((ll_sse[i] - ll_r[i]).abs() < 1e-4);
+                assert_eq!(rw_sse[i], rw_r[i]);
+                assert_eq!(mt_sse[i], mt_r[i]);
+                assert!((d2_sse[i] - d2_r[i]).abs() < 1e-4);
             }
-            assert_eq!(best_sse.1, best_ref.1);
-            assert!((best_sse.0 - best_ref.0).abs() < 1e-5);
         }
     }
 }
