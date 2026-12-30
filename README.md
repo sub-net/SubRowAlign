@@ -3,6 +3,7 @@
 SubRowAlign is a `#![no_std]` + `alloc` Rust library for orchards and row crops. It aligns detected tree and plant stems to surveyed planting-row slots across seasons, replants, missing trees, and degraded GNSS.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubRowAlign>
+- **GitHub mirror:** <https://github.com/sub-net/SubRowAlign> · **All Sub-Net OSS:** <https://github.com/sub-net>
 
 ## Crates
 
