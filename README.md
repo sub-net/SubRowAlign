@@ -14,6 +14,8 @@ SubRowAlign is a `#![no_std]` + `alloc` Rust library for orchards and row crops.
 
 - **`sub-rowalign-wasm`** (`sub_rowalign_wasm`): `wasm-bindgen` JSON bindings backed by the `no_std` core for browser debugging.
 
+- **`benchmarks/`** (`sub-rowalign-compare`): standalone comparative suite outside the root workspace. It compares `SubRowAlign` against `kiddo`, `nalgebra`, `pathfinding`, `dtw_rs`, and naive particle filters.
+
 ## Coordinate Frame
 
 All registration runs in a right-handed local metric ENU frame `(x_east_m, y_north_m)`. Core math never uses raw WGS84 degrees.
@@ -36,9 +38,68 @@ For each planting row polyline `P_0 .. P_{k-1}` ordered from slot `0` to slot `N
 
 ## Research References
 
-- **Tree-SLAM (`arxiv:2507.12093`, 2025):** Rapado-Rincon and Kootstra, *Tree-SLAM: semantic object SLAM for efficient mapping of individual trees in orchards*.
+- **Tree-SLAM (`arxiv:2507.12093`, 2025):** Rapado-Rincon and Kootstra, *Tree-SLAM: semantic object SLAM for efficient mapping of individual trees in orchards*. Field tests report 99.0% recall in leafless pear (0.18 m mean error) and 85.4% in leafed pear. Leafless apple reaches 84.6% recall against a 44.6% baseline.
 
-- **SeeTree (`arxiv:2504.10764`, 2025):** Brown, Grimm, and Davidson, *SeeTree: A modular, open-source system for tree detection and orchard localization*.
+- **SeeTree (`arxiv:2504.10764`, 2025):** Brown, Grimm, and Davidson, *SeeTree: A modular, open-source system for tree detection and orchard localization*. Field tests report 99% convergence across 800 trials and 99% headland tracking across 860 trials. Trunk width cut convergence distance by 45% and error by 31%.
+
+## Benchmarks
+
+All numbers below come from single-core release builds (`lto = "thin"`, `codegen-units = 1`) on the Linux `x86_64` CI runner at commit `66da7ea`. All methods run on the same seeded datasets.
+
+Reproduce the full suite:
+
+```bash
+cargo run --locked --release -p sub-rowalign-cli -- bench --check-gates
+cargo run --locked --release --manifest-path benchmarks/Cargo.toml
+```
+
+### Tuning Gains (`sub-rowalign bench`)
+
+| Benchmark | Baseline (`25075dc`) | Tuned (`66da7ea`) | Throughput | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Batch (`align_row`, 18,892 slots / 100 rows) | 77.25 ms | 13.96 ms (p95 17.15 ms) | 1,352,937 slots/s | 5.53x |
+| Batch (`RowAlignWorkspace`, 18,892 slots) | 77.25 ms | 13.72 ms (p95 13.85 ms) | 1,377,409 slots/s | 5.63x |
+| Online `SeeTreeFilter` (512p x 8 trunks) | 0.4327 ms/step | 0.1749 ms/step (p95 0.1880 ms) | 5,717 steps/s | 2.47x |
+
+### Full-Orchard Batch Speed (18,892 Slots, 100 Rows)
+
+| Method | Median (ms) | Throughput | Batch F1 | Relative Time |
+| --- | ---: | ---: | ---: | ---: |
+| `SubRowAlign (workspace)` | **11.98** | **1,576,828 slots/s** | **100.00%** | **0.97x** |
+| `SubRowAlign` | **12.35** | **1,530,286 slots/s** | **100.00%** | **1.00x** |
+| `nalgebra` SVD-ICP | 12.24 | 1,543,362 slots/s | 20.07% | 0.99x |
+| `dtw_rs` Standard DTW | 23.50 | 803,907 slots/s | 16.74% | 1.90x |
+| `kiddo` ICP | 26.53 | 711,987 slots/s | 20.07% | 2.15x |
+| `pathfinding` Hungarian (shift-comp) | 225.95 | 83,610 slots/s | 17.03% | 18.30x |
+| `pathfinding` Hungarian (raw) | 845.60 | 22,342 slots/s | 0.00% | 68.49x |
+| `kiddo` NN (no alignment) | 3.54 | 5,334,256 slots/s | 0.00% | 0.29x |
+
+### Batch Accuracy Across Scenarios
+
+- `clean_0.9m`: 1,000 slots, 0.9 m spacing, low noise (±0.05 m), 0.3 m bias.
+- `gap_stress_0.9m`: 1,000 slots, 15% missing (3-tree gaps), 10% spurious posts, ±1.8 m bias, ±0.12 m jitter, ±2° skew.
+- `torture_5gap_drift`: 1,000 slots on curved rows, 20% missing (5-tree gaps), 18% spurious posts, ±2.8 m bias, ±0.15 m jitter, ±3° skew.
+- `replant_caliper`: 300 slots, 10 replants with 50% caliper drop, ±1.5 m bias, ±1.5° skew.
+
+| Method | `clean_0.9m` F1 | `gap_stress_0.9m` F1 (shifts) | `torture_5gap_drift` F1 (shifts) | `replant_caliper` F1 (replants) |
+| --- | ---: | ---: | ---: | ---: |
+| `SubRowAlign` | **100.00%** (0.78 ms) | **100.00% (0)** (0.96 ms) | **100.00% (0)** (1.18 ms) | **100.00% (10/10)** (0.25 ms) |
+| `nalgebra` SVD-ICP | 100.00% (0.53 ms) | 0.00% (10) | 39.95% (6) | 0.00% (n/a) |
+| `kiddo` ICP | 100.00% (1.13 ms) | 0.00% (10) | 39.95% (6) | 0.00% (n/a) |
+| `pathfinding` Hungarian (shift-comp) | 100.00% (2.63 ms) | 0.00% (10) | 35.96% (7) | 0.00% (n/a) |
+| `dtw_rs` Standard DTW | 100.00% (1.40 ms) | 0.00% (10) | 34.89% (8) | 0.00% (n/a) |
+| `pathfinding` Hungarian (raw) | 100.00% (3.24 ms) | 0.00% (10) | 0.00% (10) | 0.00% (n/a) |
+| `kiddo` NN | 100.00% (0.38 ms) | 0.00% (10) | 0.00% (10) | 0.00% (n/a) |
+
+### Online Particle Filter Accuracy and Speed (1,134-Slot Map)
+
+| Method | Conv. (100 trials) | Mean RMSE | U-Turns | 512p x 8t (steps/s) | 4,096p x 8t (steps/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `SubRowAlign::SeeTreeFilter` | **100/100 (100.0%)** | **0.016 m** | **10/10** | **0.1677 ms (5,962/s, 42.8x)** | **1.2098 ms (827/s, 47.2x)** |
+| Pos-Only PF (grid, no caliper) | 65/100 (65.0%) | 0.474 m | n/a | 0.1644 ms (6,083/s, 43.6x) | 1.0439 ms (958/s, 54.7x) |
+| Naive Brute-Force PF (no grid) | 63/100 (63.0%) | 0.527 m | n/a | 7.1764 ms (139/s, 1.0x) | 57.0795 ms (18/s, 1.0x) |
+
+Single-core CPU execution runs 4,096-particle wide-prior global localization at over 800 Hz without a GPU.
 
 ## CLI Quick Start
 
@@ -66,7 +127,7 @@ sub-rowalign bench --check-gates
 
 - `verify`: runs the end-to-end synthetic accuracy suite (0.9 m gap stress, replant detection, and SeeTree U-turn trials). It exits non-zero if any gate fails.
 
-- `bench`: times full-orchard registration (18,892 slots across 100 rows, gate `< 150 ms`) and particle filter steps (512 particles, 8 trunks, gate `< 1.0 ms/step`). Pass `--check-gates` in CI to enforce both limits.
+- `bench`: times full-orchard alignment (18,892 slots across 100 rows, gate `< 35 ms`) for `align_row` and `RowAlignWorkspace`. It also times 512-particle filter steps with 8 trunks (gate `< 0.35 ms/step`), prints `p50`/`p95`/`min`/`max` and throughput, and enforces both gates with `--check-gates`.
 
 ## C99 FFI
 
