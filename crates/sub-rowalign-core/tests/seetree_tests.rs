@@ -1545,3 +1545,105 @@ fn seetree_extreme_finite_radii_construct_without_panic() {
         .expect("extreme finite radius must construct");
     }
 }
+
+fn m4_slot(id: u64, row: u32, x: f64, y: f64) -> PlantingSlot {
+    PlantingSlot {
+        slot_id: id,
+        row_id: row,
+        slot_index: 0,
+        x_m: x,
+        y_m: y,
+        prior_caliper_m: 0.10,
+        flags: 0,
+    }
+}
+
+fn m4_cfg(grid_cell_m: f64) -> SeeTreeConfig {
+    SeeTreeConfig {
+        max_obs_dist_m: 0.75,
+        sigma_pos_m: 0.25,
+        outlier_nll_floor: 6.0,
+        grid_cell_m,
+        ..SeeTreeConfig::default()
+    }
+}
+
+fn m4_lock(slots: &[PlantingSlot], n: usize, grid_cell_m: f64) -> Option<u32> {
+    lock_matched_row_at(
+        slots,
+        Pose2D {
+            x_m: 0.0,
+            y_m: 129.000008,
+            theta_rad: 0.0,
+        },
+        0.0,
+        -1.0,
+        n,
+        0.10,
+        m4_cfg(grid_cell_m),
+    )
+}
+
+fn m4_extent_catalog(far_xy: f64) -> Vec<PlantingSlot> {
+    vec![
+        m4_slot(1, 1, 0.0, 0.0),
+        m4_slot(2, 20, 0.0, 127.250009),
+        m4_slot(3, 5, far_xy, far_xy),
+    ]
+}
+
+fn m4_replication_catalog(distant_count: usize) -> Vec<PlantingSlot> {
+    let mut slots = vec![
+        m4_slot(1, 1, 0.0, 0.0),
+        m4_slot(2, 20, 0.0, 127.250009),
+        m4_slot(3, 5, 210.0, 150.0),
+    ];
+    for k in 0..distant_count {
+        slots.push(PlantingSlot {
+            slot_id: (k as u64) + 4,
+            row_id: 100 + (k / 200) as u32,
+            slot_index: (k % 200) as u32,
+            x_m: 10.75 + (k % 200) as f64,
+            y_m: 0.75 + (k / 200) as f64,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        });
+    }
+    slots
+}
+
+#[test]
+fn seetree_hashed_f32_extent_fallback_keeps_boundary_row_20() {
+    let fail_slots = m4_extent_catalog(190.499999);
+    let control_slots = m4_extent_catalog(190.49);
+    for n in [1_usize, 8, 11] {
+        assert_eq!(
+            m4_lock(&fail_slots, n, 0.75),
+            Some(20),
+            "f32 extent fallback must lock row 20 for {n} particles"
+        );
+        assert_eq!(
+            m4_lock(&control_slots, n, 0.75),
+            Some(20),
+            "extent control must lock row 20 for {n} particles"
+        );
+    }
+}
+
+#[test]
+fn seetree_hashed_replication_cap_fallback_keeps_boundary_row_20() {
+    let fail_slots = m4_replication_catalog(15_000);
+    let control_slots = m4_replication_catalog(14_000);
+    for n in [1_usize, 8, 11] {
+        assert_eq!(
+            m4_lock(&fail_slots, n, 1.5),
+            Some(20),
+            "replication-cap fallback must lock row 20 for {n} particles"
+        );
+        assert_eq!(
+            m4_lock(&control_slots, n, 1.5),
+            Some(20),
+            "replication control must lock row 20 for {n} particles"
+        );
+    }
+}
