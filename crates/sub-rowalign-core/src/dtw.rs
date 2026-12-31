@@ -127,12 +127,12 @@ pub(crate) fn align_sequence_with_scratch(
     sc: &mut DtwScratch,
 ) -> DtwOutput {
     let slots = frame.slots();
-    let slot_s = frame.slot_s();
-    let slot_s_f32 = frame.slot_s_f32();
-    let slot_cal = frame.slot_caliper();
-    let slot_flags = frame.slot_flags();
-    let m = dets.len();
     let n = slots.len();
+    let slot_s = &frame.slot_s()[..n];
+    let slot_s_f32 = &frame.slot_s_f32()[..n];
+    let slot_cal = &frame.slot_caliper()[..n];
+    let slot_flags = &frame.slot_flags()[..n];
+    let m = dets.len();
 
     if m == 0 {
         return DtwOutput {
@@ -194,11 +194,18 @@ pub(crate) fn align_sequence_with_scratch(
             0.0
         };
         let cross_term = cfg.weight_cross * d.n_m * d.n_m;
+        let det_edges = graph.det_edges(i);
+        let inv_edge_len = if det_edges.is_empty() {
+            0.0
+        } else {
+            1.0 / (det_edges.len() as f64)
+        };
 
         for j in lo..hi {
             let ds = d.s_m - slot_s[j];
-            let g_score = graph.topology_score_fast(
-                i,
+            let g_score = NeighborhoodGraph::topology_score_for_edges(
+                det_edges,
+                inv_edge_len,
                 j,
                 slot_s_f32,
                 inv_spacing_f32,

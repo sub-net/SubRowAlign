@@ -826,6 +826,8 @@ fn score_1d_shift(
     cfg: &AlignConfig,
 ) -> Score {
     let n = slot_s.len();
+    let slot_cal = &slot_cal[..n];
+    let slot_flags = &slot_flags[..n];
     let inv_tol2 = 1.0 / (tol * tol).max(1e-24);
     let inv_max_n2 = 1.0 / (cfg.max_cross_track_m * cfg.max_cross_track_m).max(1e-24);
     let inv_cal_sigma = safe_inv_cal_sigma_f32(cfg.caliper_sigma_m);
@@ -1807,13 +1809,13 @@ fn score_se2_fast_count(
     max_cross_track_m: f64,
 ) -> usize {
     let slots = frame.slots();
-    let slot_flags = frame.slot_flags();
-    let stx = frame.slot_tx();
-    let sty = frame.slot_ty();
     let n = slots.len();
+    let slot_flags = &frame.slot_flags()[..n];
+    let stx = &frame.slot_tx()[..n];
+    let sty = &frame.slot_ty()[..n];
 
     if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
-        let slot_u = frame.slot_chord_u();
+        let slot_u = &frame.slot_chord_u()[..n];
         let (ax0, ay0, tx0, ty0) = frame.chord_basis();
         let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
         let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
@@ -1895,11 +1897,11 @@ fn score_and_collect_se2(
     out: &mut Vec<(usize, usize, f64)>,
 ) -> Score {
     let slots = frame.slots();
-    let slot_cal = frame.slot_caliper();
-    let slot_flags = frame.slot_flags();
-    let stx = frame.slot_tx();
-    let sty = frame.slot_ty();
     let n = slots.len();
+    let slot_cal = &frame.slot_caliper()[..n];
+    let slot_flags = &frame.slot_flags()[..n];
+    let stx = &frame.slot_tx()[..n];
+    let sty = &frame.slot_ty()[..n];
     let inv_tol2 = 1.0 / (inlier_tol_m * inlier_tol_m).max(1e-24);
     let inv_max_n2 = 1.0 / (cfg.max_cross_track_m * cfg.max_cross_track_m).max(1e-24);
     let inv_cal_sigma = safe_inv_cal_sigma_f32(cfg.caliper_sigma_m);
@@ -1914,7 +1916,7 @@ fn score_and_collect_se2(
     let mut last_pair_err2 = f64::INFINITY;
 
     if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
-        let slot_u = frame.slot_chord_u();
+        let slot_u = &frame.slot_chord_u()[..n];
         let (ax0, ay0, tx0, ty0) = frame.chord_basis();
         let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
         let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;
@@ -2066,11 +2068,11 @@ fn score_se2(
     cfg: &AlignConfig,
 ) -> Score {
     let slots = frame.slots();
-    let slot_cal = frame.slot_caliper();
-    let slot_flags = frame.slot_flags();
-    let stx = frame.slot_tx();
-    let sty = frame.slot_ty();
     let n = slots.len();
+    let slot_cal = &frame.slot_caliper()[..n];
+    let slot_flags = &frame.slot_flags()[..n];
+    let stx = &frame.slot_tx()[..n];
+    let sty = &frame.slot_ty()[..n];
     let inv_tol2 = 1.0 / (inlier_tol_m * inlier_tol_m).max(1e-24);
     let inv_max_n2 = 1.0 / (cfg.max_cross_track_m * cfg.max_cross_track_m).max(1e-24);
     let inv_cal_sigma = safe_inv_cal_sigma_f32(cfg.caliper_sigma_m);
@@ -2084,7 +2086,7 @@ fn score_se2(
     let mut last_reward = 0.0_f64;
 
     if frame.is_chord_monotonic() && frame.max_chord_dev_m() <= 0.15 {
-        let slot_u = frame.slot_chord_u();
+        let slot_u = &frame.slot_chord_u()[..n];
         let (ax0, ay0, tx0, ty0) = frame.chord_basis();
         let a_ux = xf.cos_t * tx0 + xf.sin_t * ty0;
         let a_uy = -xf.sin_t * tx0 + xf.cos_t * ty0;

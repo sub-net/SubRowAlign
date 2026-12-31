@@ -668,53 +668,43 @@ mod avx2 {
                 let mut v_best_d2 = v_max_d2;
 
                 if valid_bits != 0 {
-                    let v_cid = _mm256_blendv_epi8(
-                        v_ineg1,
-                        _mm256_add_epi32(_mm256_mullo_epi32(v_cy, v_nx), v_cx),
-                        in_bounds,
-                    );
-                    let mut cid_arr = [0i32; 8];
-                    _mm256_storeu_si256(cid_arr.as_mut_ptr().cast(), v_cid);
-                    let mut done_mask = (!valid_bits) & 0xFF;
+                    let v_cid_raw = _mm256_add_epi32(_mm256_mullo_epi32(v_cy, v_nx), v_cx);
+                    let cid0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(v_cid_raw));
+                    let all_same_cell = valid_bits == 0xFF
+                        && _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                            v_cid_raw,
+                            _mm256_set1_epi32(cid0),
+                        ))) == 0xFF;
 
-                    while done_mask != 0xFF {
-                        let first = (!done_mask).trailing_zeros() as usize;
-                        let cid = cid_arr[first];
-                        let lane_mask_i = _mm256_cmpeq_epi32(v_cid, _mm256_set1_epi32(cid));
-                        let lane_mask_f = _mm256_castsi256_ps(lane_mask_i);
-                        done_mask |= _mm256_movemask_ps(lane_mask_f) as u32;
-
-                        let cell_idx = cid as usize;
-                        let start = offsets[cell_idx] as usize;
-                        let end = offsets[cell_idx + 1] as usize;
-                        if start == end {
-                            continue;
-                        }
-
-                        if obs.has_caliper {
-                            for slot in &slots[start..end] {
-                                let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
-                                let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
-                                let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-                                let active = _mm256_and_ps(
-                                    lane_mask_f,
-                                    _mm256_cmp_ps(d2, v_max_d2, _CMP_LE_OQ),
-                                );
-                                if _mm256_movemask_ps(active) == 0 {
-                                    continue;
-                                }
-                                // Caliper residual depends only on (obs, slot), NOT on particle pose!
-                                let nll_w = if slot.prior_caliper_m > 0.0 {
-                                    huber_nll_f32(
-                                        (obs.caliper_m - slot.prior_caliper_m) * mp.inv_sigma_width,
-                                    )
-                                } else {
-                                    0.5
-                                };
-                                let quad = _mm256_mul_ps(d2, v_half_inv_sp2);
-                                let gt_huber = _mm256_cmp_ps(d2, v_huber_sq, _CMP_GT_OQ);
-                                let nll_pos =
-                                    if _mm256_movemask_ps(_mm256_and_ps(active, gt_huber)) != 0 {
+                    if all_same_cell {
+                        let cell_idx = cid0 as usize;
+                        let cell_off = &offsets[cell_idx..cell_idx + 2];
+                        let start = cell_off[0] as usize;
+                        let end = cell_off[1] as usize;
+                        if start < end {
+                            if obs.has_caliper {
+                                for slot in &slots[start..end] {
+                                    let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
+                                    let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
+                                    let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
+                                    let active = _mm256_cmp_ps(d2, v_max_d2, _CMP_LE_OQ);
+                                    if _mm256_movemask_ps(active) == 0 {
+                                        continue;
+                                    }
+                                    let nll_w = if slot.prior_caliper_m > 0.0 {
+                                        huber_nll_f32(
+                                            (obs.caliper_m - slot.prior_caliper_m)
+                                                * mp.inv_sigma_width,
+                                        )
+                                    } else {
+                                        0.5
+                                    };
+                                    let quad = _mm256_mul_ps(d2, v_half_inv_sp2);
+                                    let gt_huber = _mm256_cmp_ps(d2, v_huber_sq, _CMP_GT_OQ);
+                                    let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(
+                                        active, gt_huber,
+                                    )) != 0
+                                    {
                                         let lin = _mm256_mul_ps(
                                             v_huber_delta,
                                             _mm256_fmsub_ps(
@@ -727,77 +717,216 @@ mod avx2 {
                                     } else {
                                         quad
                                     };
-                                let nll = _mm256_add_ps(nll_pos, _mm256_set1_ps(nll_w));
-                                let better = _mm256_and_ps(
-                                    active,
-                                    _mm256_cmp_ps(nll, v_best_nll, _CMP_LT_OQ),
-                                );
-                                if _mm256_movemask_ps(better) != 0 {
-                                    v_best_nll = _mm256_blendv_ps(v_best_nll, nll, better);
-                                    v_best_d2 = _mm256_blendv_ps(v_best_d2, d2, better);
-                                    v_best_row = _mm256_blendv_epi8(
-                                        v_best_row,
-                                        _mm256_set1_epi32(slot.row_idx as i32),
-                                        _mm256_castps_si256(better),
+                                    let nll = _mm256_add_ps(nll_pos, _mm256_set1_ps(nll_w));
+                                    let better = _mm256_and_ps(
+                                        active,
+                                        _mm256_cmp_ps(nll, v_best_nll, _CMP_LT_OQ),
                                     );
+                                    if _mm256_movemask_ps(better) != 0 {
+                                        v_best_nll = _mm256_blendv_ps(v_best_nll, nll, better);
+                                        v_best_d2 = _mm256_blendv_ps(v_best_d2, d2, better);
+                                        v_best_row = _mm256_blendv_epi8(
+                                            v_best_row,
+                                            _mm256_set1_epi32(slot.row_idx as i32),
+                                            _mm256_castps_si256(better),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let mut cell_d2 = v_best_d2;
+                                let mut cell_row = v_best_row;
+                                let mut cell_hit_mask = v_zero;
+                                let mut any_hit = false;
+                                for slot in &slots[start..end] {
+                                    let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
+                                    let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
+                                    let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
+                                    let better = _mm256_cmp_ps(d2, cell_d2, _CMP_LT_OQ);
+                                    if _mm256_movemask_ps(better) != 0 {
+                                        any_hit = true;
+                                        cell_hit_mask = _mm256_or_ps(cell_hit_mask, better);
+                                        cell_d2 = _mm256_blendv_ps(cell_d2, d2, better);
+                                        cell_row = _mm256_blendv_epi8(
+                                            cell_row,
+                                            _mm256_set1_epi32(slot.row_idx as i32),
+                                            _mm256_castps_si256(better),
+                                        );
+                                    }
+                                }
+                                if any_hit {
+                                    let quad = _mm256_mul_ps(cell_d2, v_half_inv_sp2);
+                                    let gt_huber =
+                                        _mm256_cmp_ps(cell_d2, v_huber_sq, _CMP_GT_OQ);
+                                    let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(
+                                        cell_hit_mask,
+                                        gt_huber,
+                                    )) != 0
+                                    {
+                                        let lin = _mm256_mul_ps(
+                                            v_huber_delta,
+                                            _mm256_fmsub_ps(
+                                                _mm256_sqrt_ps(cell_d2),
+                                                v_inv_sp,
+                                                v_half_huber,
+                                            ),
+                                        );
+                                        _mm256_blendv_ps(quad, lin, gt_huber)
+                                    } else {
+                                        quad
+                                    };
+                                    let better = _mm256_and_ps(
+                                        cell_hit_mask,
+                                        _mm256_cmp_ps(nll_pos, v_best_nll, _CMP_LT_OQ),
+                                    );
+                                    if _mm256_movemask_ps(better) != 0 {
+                                        v_best_nll =
+                                            _mm256_blendv_ps(v_best_nll, nll_pos, better);
+                                        v_best_d2 =
+                                            _mm256_blendv_ps(v_best_d2, cell_d2, better);
+                                        v_best_row = _mm256_blendv_epi8(
+                                            v_best_row,
+                                            cell_row,
+                                            _mm256_castps_si256(better),
+                                        );
+                                    }
                                 }
                             }
-                        } else {
-                            let mut cell_d2 = v_best_d2;
-                            let mut cell_row = v_best_row;
-                            let mut cell_hit_mask = v_zero;
-                            let mut any_hit = false;
-                            for slot in &slots[start..end] {
-                                let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
-                                let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
-                                let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-                                let better = _mm256_and_ps(
-                                    lane_mask_f,
-                                    _mm256_cmp_ps(d2, cell_d2, _CMP_LT_OQ),
-                                );
-                                if _mm256_movemask_ps(better) != 0 {
-                                    any_hit = true;
-                                    cell_hit_mask = _mm256_or_ps(cell_hit_mask, better);
-                                    cell_d2 = _mm256_blendv_ps(cell_d2, d2, better);
-                                    cell_row = _mm256_blendv_epi8(
-                                        cell_row,
-                                        _mm256_set1_epi32(slot.row_idx as i32),
-                                        _mm256_castps_si256(better),
-                                    );
-                                }
+                        }
+                    } else {
+                        let v_cid = _mm256_blendv_epi8(v_ineg1, v_cid_raw, in_bounds);
+                        let mut cid_arr = [0i32; 8];
+                        _mm256_storeu_si256(cid_arr.as_mut_ptr().cast(), v_cid);
+                        let mut done_mask = (!valid_bits) & 0xFF;
+
+                        while done_mask != 0xFF {
+                            let first = (!done_mask).trailing_zeros() as usize;
+                            let cid = cid_arr[first];
+                            let lane_mask_i = _mm256_cmpeq_epi32(v_cid, _mm256_set1_epi32(cid));
+                            let lane_mask_f = _mm256_castsi256_ps(lane_mask_i);
+                            done_mask |= _mm256_movemask_ps(lane_mask_f) as u32;
+
+                            let cell_idx = cid as usize;
+                            let cell_off = &offsets[cell_idx..cell_idx + 2];
+                            let start = cell_off[0] as usize;
+                            let end = cell_off[1] as usize;
+                            if start == end {
+                                continue;
                             }
-                            if any_hit {
-                                let quad = _mm256_mul_ps(cell_d2, v_half_inv_sp2);
-                                let gt_huber = _mm256_cmp_ps(cell_d2, v_huber_sq, _CMP_GT_OQ);
-                                let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(
-                                    cell_hit_mask,
-                                    gt_huber,
-                                )) != 0
-                                {
-                                    let lin = _mm256_mul_ps(
-                                        v_huber_delta,
-                                        _mm256_fmsub_ps(
-                                            _mm256_sqrt_ps(cell_d2),
-                                            v_inv_sp,
-                                            v_half_huber,
-                                        ),
+
+                            if obs.has_caliper {
+                                for slot in &slots[start..end] {
+                                    let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
+                                    let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
+                                    let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
+                                    let active = _mm256_and_ps(
+                                        lane_mask_f,
+                                        _mm256_cmp_ps(d2, v_max_d2, _CMP_LE_OQ),
                                     );
-                                    _mm256_blendv_ps(quad, lin, gt_huber)
-                                } else {
-                                    quad
-                                };
-                                let better = _mm256_and_ps(
-                                    cell_hit_mask,
-                                    _mm256_cmp_ps(nll_pos, v_best_nll, _CMP_LT_OQ),
-                                );
-                                if _mm256_movemask_ps(better) != 0 {
-                                    v_best_nll = _mm256_blendv_ps(v_best_nll, nll_pos, better);
-                                    v_best_d2 = _mm256_blendv_ps(v_best_d2, cell_d2, better);
-                                    v_best_row = _mm256_blendv_epi8(
-                                        v_best_row,
-                                        cell_row,
-                                        _mm256_castps_si256(better),
+                                    if _mm256_movemask_ps(active) == 0 {
+                                        continue;
+                                    }
+                                    // Caliper residual depends only on (obs, slot), NOT on particle pose!
+                                    let nll_w = if slot.prior_caliper_m > 0.0 {
+                                        huber_nll_f32(
+                                            (obs.caliper_m - slot.prior_caliper_m)
+                                                * mp.inv_sigma_width,
+                                        )
+                                    } else {
+                                        0.5
+                                    };
+                                    let quad = _mm256_mul_ps(d2, v_half_inv_sp2);
+                                    let gt_huber = _mm256_cmp_ps(d2, v_huber_sq, _CMP_GT_OQ);
+                                    let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(
+                                        active, gt_huber,
+                                    )) != 0
+                                    {
+                                        let lin = _mm256_mul_ps(
+                                            v_huber_delta,
+                                            _mm256_fmsub_ps(
+                                                _mm256_sqrt_ps(d2),
+                                                v_inv_sp,
+                                                v_half_huber,
+                                            ),
+                                        );
+                                        _mm256_blendv_ps(quad, lin, gt_huber)
+                                    } else {
+                                        quad
+                                    };
+                                    let nll = _mm256_add_ps(nll_pos, _mm256_set1_ps(nll_w));
+                                    let better = _mm256_and_ps(
+                                        active,
+                                        _mm256_cmp_ps(nll, v_best_nll, _CMP_LT_OQ),
                                     );
+                                    if _mm256_movemask_ps(better) != 0 {
+                                        v_best_nll = _mm256_blendv_ps(v_best_nll, nll, better);
+                                        v_best_d2 = _mm256_blendv_ps(v_best_d2, d2, better);
+                                        v_best_row = _mm256_blendv_epi8(
+                                            v_best_row,
+                                            _mm256_set1_epi32(slot.row_idx as i32),
+                                            _mm256_castps_si256(better),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let mut cell_d2 = v_best_d2;
+                                let mut cell_row = v_best_row;
+                                let mut cell_hit_mask = v_zero;
+                                let mut any_hit = false;
+                                for slot in &slots[start..end] {
+                                    let dx = _mm256_sub_ps(v_wx, _mm256_set1_ps(slot.x_rel));
+                                    let dy = _mm256_sub_ps(v_wy, _mm256_set1_ps(slot.y_rel));
+                                    let d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
+                                    let better = _mm256_and_ps(
+                                        lane_mask_f,
+                                        _mm256_cmp_ps(d2, cell_d2, _CMP_LT_OQ),
+                                    );
+                                    if _mm256_movemask_ps(better) != 0 {
+                                        any_hit = true;
+                                        cell_hit_mask = _mm256_or_ps(cell_hit_mask, better);
+                                        cell_d2 = _mm256_blendv_ps(cell_d2, d2, better);
+                                        cell_row = _mm256_blendv_epi8(
+                                            cell_row,
+                                            _mm256_set1_epi32(slot.row_idx as i32),
+                                            _mm256_castps_si256(better),
+                                        );
+                                    }
+                                }
+                                if any_hit {
+                                    let quad = _mm256_mul_ps(cell_d2, v_half_inv_sp2);
+                                    let gt_huber =
+                                        _mm256_cmp_ps(cell_d2, v_huber_sq, _CMP_GT_OQ);
+                                    let nll_pos = if _mm256_movemask_ps(_mm256_and_ps(
+                                        cell_hit_mask,
+                                        gt_huber,
+                                    )) != 0
+                                    {
+                                        let lin = _mm256_mul_ps(
+                                            v_huber_delta,
+                                            _mm256_fmsub_ps(
+                                                _mm256_sqrt_ps(cell_d2),
+                                                v_inv_sp,
+                                                v_half_huber,
+                                            ),
+                                        );
+                                        _mm256_blendv_ps(quad, lin, gt_huber)
+                                    } else {
+                                        quad
+                                    };
+                                    let better = _mm256_and_ps(
+                                        cell_hit_mask,
+                                        _mm256_cmp_ps(nll_pos, v_best_nll, _CMP_LT_OQ),
+                                    );
+                                    if _mm256_movemask_ps(better) != 0 {
+                                        v_best_nll =
+                                            _mm256_blendv_ps(v_best_nll, nll_pos, better);
+                                        v_best_d2 =
+                                            _mm256_blendv_ps(v_best_d2, cell_d2, better);
+                                        v_best_row = _mm256_blendv_epi8(
+                                            v_best_row,
+                                            cell_row,
+                                            _mm256_castps_si256(better),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -865,8 +994,9 @@ mod avx2 {
 
             let mut m_arr = [0i32; 8];
             _mm256_storeu_si256(m_arr.as_mut_ptr().cast(), v_matches);
+            let pm = &mut particle_matches[base..base + 8];
             for k in 0..8 {
-                particle_matches[base + k] = m_arr[k].min(u16::MAX as i32) as u16;
+                pm[k] = m_arr[k].min(u16::MAX as i32) as u16;
             }
 
             if !any_extra && _mm256_movemask_epi8(_mm256_cmpeq_epi32(v_r1, v_ino_row)) == -1 {
@@ -1067,11 +1197,14 @@ mod avx2 {
                 _mm256_insertf128_ps(_mm256_castps128_ps256(ry_lo), ry_hi, 1),
             );
 
+            let ps = &mut particles[base..base + 8];
+            let xs_b = &xs[base..base + 8];
+            let ys_b = &ys[base..base + 8];
+            let th_b = &thetas_f32[base..base + 8];
             for k in 0..8 {
-                let idx = base + k;
-                particles[idx].x_m = xs[idx];
-                particles[idx].y_m = ys[idx];
-                particles[idx].theta_rad = thetas_f32[idx] as f64;
+                ps[k].x_m = xs_b[k];
+                ps[k].y_m = ys_b[k];
+                ps[k].theta_rad = th_b[k] as f64;
             }
         }
 

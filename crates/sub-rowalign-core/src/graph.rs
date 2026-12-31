@@ -23,7 +23,7 @@ pub struct AlignedDetection {
 
 /// Directed edge vector `(ds, dn)` from a detection to one of its k-NN neighbors.
 #[derive(Clone, Copy, Debug, Default)]
-struct EdgeVec {
+pub(crate) struct EdgeVec {
     ds: f32,
     dn: f32,
 }
@@ -215,7 +215,7 @@ impl NeighborhoodGraph {
     }
 
     #[inline(always)]
-    fn det_edges(&self, det_idx: usize) -> &[EdgeVec] {
+    pub(crate) fn det_edges(&self, det_idx: usize) -> &[EdgeVec] {
         if self.use_fixed4 {
             let node = &self.fixed4[det_idx];
             &node.edges[..node.len as usize]
@@ -273,6 +273,35 @@ impl NeighborhoodGraph {
         if det_edges.is_empty() {
             return 0.5;
         }
+        Self::topology_score_for_edges(
+            det_edges,
+            1.0 / (det_edges.len() as f64),
+            slot_idx,
+            slot_s,
+            inv_spacing,
+            tol,
+            tol2,
+            inv_tol,
+        )
+    }
+
+    /// Evaluates topology score for pre-fetched `det_edges` (hoists edge slice lookup and
+    /// `1.0 / det_edges.len()` outside the inner candidate-slot loop in Stage 3 DTW).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn topology_score_for_edges(
+        det_edges: &[EdgeVec],
+        inv_edge_len: f64,
+        slot_idx: usize,
+        slot_s: &[f32],
+        inv_spacing: f32,
+        tol: f32,
+        tol2: f32,
+        inv_tol: f32,
+    ) -> f64 {
+        if det_edges.is_empty() {
+            return 0.5;
+        }
 
         let n = slot_s.len();
         let last = (n - 1) as isize;
@@ -326,7 +355,7 @@ impl NeighborhoodGraph {
             }
         }
 
-        ((matched_weight as f64) / det_edges.len() as f64).clamp(0.0, 1.0)
+        ((matched_weight as f64) * inv_edge_len).clamp(0.0, 1.0)
     }
 }
 

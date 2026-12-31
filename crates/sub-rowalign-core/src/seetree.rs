@@ -904,12 +904,16 @@ impl SeeTreeFilter {
         let sig_theta = self.cfg.sigma_theta_rad * noise_scale;
         let ox = self.grid.origin_x;
         let oy = self.grid.origin_y;
-        let n = self.xs.len();
 
-        for i in 0..n {
-            self.noise_ds[i] = (odom.ds_m + self.rng.next_normal() * sig_s) as f32;
-            self.noise_dlat[i] = (odom.dlat_m + self.rng.next_normal() * sig_lat) as f32;
-            self.noise_dth[i] = (odom.dtheta_rad + self.rng.next_normal() * sig_theta) as f32;
+        for ((ds, dlat), dth) in self
+            .noise_ds
+            .iter_mut()
+            .zip(self.noise_dlat.iter_mut())
+            .zip(self.noise_dth.iter_mut())
+        {
+            *ds = (odom.ds_m + self.rng.next_normal() * sig_s) as f32;
+            *dlat = (odom.dlat_m + self.rng.next_normal() * sig_lat) as f32;
+            *dth = (odom.dtheta_rad + self.rng.next_normal() * sig_theta) as f32;
         }
 
         #[cfg(feature = "simd")]
@@ -930,7 +934,7 @@ impl SeeTreeFilter {
         );
 
         #[cfg(not(feature = "simd"))]
-        for i in 0..n {
+        for i in 0..self.xs.len() {
             let th = self.thetas_f32[i];
             let dt = self.noise_dth[i];
             let (sm, cm) = fast_sincos_f32(th + 0.5 * dt);
@@ -1221,14 +1225,14 @@ impl SeeTreeFilter {
         if n > 1 && n_eff < self.cfg.resample_ratio * n_f {
             self.systematic_resample();
         } else {
-            for i in 0..n {
-                self.particles[i].weight = self.weights_f32[i] as f64;
+            for (p, &w) in self.particles.iter_mut().zip(self.weights_f32.iter()) {
+                p.weight = w as f64;
             }
             if sum_w > 0.0 && sum_w.is_finite() {
                 let log_norm = max_lw + libm::log(sum_w) as f32;
-                for i in 0..n {
-                    let lw = self.log_w_f32[i] + chosen_alpha * self.step_ll_f32[i] - log_norm;
-                    self.log_w_f32[i] = if lw > -80.0 { lw } else { -80.0 };
+                for (lw_slot, &ll) in self.log_w_f32.iter_mut().zip(self.step_ll_f32.iter()) {
+                    let lw = *lw_slot + chosen_alpha * ll - log_norm;
+                    *lw_slot = if lw > -80.0 { lw } else { -80.0 };
                 }
             } else {
                 self.log_w_f32.fill(-libm::log(n_f) as f32);
