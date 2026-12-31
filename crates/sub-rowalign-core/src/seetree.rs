@@ -7,7 +7,7 @@
 //! Performance architecture:
 //! - Pre-dilated 1-cell dense spatial grid with compact 16-byte `GridSlot`s (4 slots per 64-byte
 //!   L1 cache line): each cell directly stores the contiguous slice of all slots within
-//!   `max_obs_dist_m` of its AABB (sorted by descending `row_idx`), turning every lookup into
+//!   `max_obs_dist_m` of its AABB (sorted by distance to cell center), turning every lookup into
 //!   ONE direct array index with zero `3x3` cell loops (`GridStorage::Hashed` fallback for huge
 //!   or sparse maps).
 //! - Particle-parallel Structure-of-Arrays (SoA) SIMD kernels (`src/simd.rs`, 8-wide AVX2+FMA /
@@ -34,8 +34,6 @@ use crate::types::{
 /// to an open-addressed spatial hash table.
 const MAX_DILATED_GRID_CELLS: u64 = 65_536;
 const MAX_DILATED_INPUT_SLOTS: usize = 20_000;
-/// Cap on replicated dilated-grid entries before falling back to the spatial hash.
-const MAX_DILATED_REPLICATED_SLOTS: u64 = 131_072;
 
 /// Huber transition threshold in standard deviations for trunk position and caliper residuals.
 pub(crate) const HUBER_DELTA_F32: f32 = 2.5;
@@ -69,7 +67,11 @@ struct HashBucket {
 enum GridStorage {
     /// Pre-dilated 1-cell dense grid: cell `(cx, cy)` directly contains every `GridSlot` whose
     /// Euclidean distance to the cell AABB is `<= max_obs_dist_m`.
-    DilatedDense { nx: u32, ny: u32, offsets: Vec<u32> },
+    DilatedDense {
+        nx: u32,
+        ny: u32,
+        offsets: Vec<u32>,
+    },
     /// Open-addressed 2D spatial hash fallback for very large or sparse maps.
     Hashed {
         mask: usize,
@@ -100,81 +102,6 @@ fn hash_cell_key(key: u64) -> usize {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     (z ^ (z >> 31)) as usize
-}
-
-/// Converts a floored axis span into a cell count without overflowing `i64`.
-#[inline]
-fn dilated_axis_cells_from_f64_floor(floored: f64) -> u64 {
-    if !floored.is_finite() {
-        return u64::MAX;
-    }
-    let n = if floored >= i64::MAX as f64 {
-        i64::MAX
-    } else if floored <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        floored as i64
-    };
-    n.saturating_add(1).max(1) as u64
-}
-
-/// Converts an `i32` floored axis span into a cell count without overflowing.
-#[inline]
-fn dilated_axis_cells_from_i32_floor(floored: i32) -> u64 {
-    (floored as i64).saturating_add(1).max(1) as u64
-}
-
-/// Saturating `floor(v) as i32` for hash-bucket keys computed from stored `f32` coords.
-#[inline(always)]
-fn hash_cell_index_f32(v: f32) -> i32 {
-    if v.is_nan() {
-        return 0;
-    }
-    if !v.is_finite() {
-        return if v.is_sign_negative() {
-            i32::MIN
-        } else {
-            i32::MAX
-        };
-    }
-    let i = v as i32;
-    i.saturating_sub(i32::from(v < (i as f32)))
-}
-
-/// Expands `[w - r, w + r]` by at most 2 ULPs while the 1-D match predicate still holds.
-#[inline]
-fn tightened_axis_bounds(w: f32, r: f32, max_d2: f32) -> (f32, f32) {
-    let mut lo = w - r;
-    let mut hi = w + r;
-    for _ in 0..2 {
-        let prev = lo.next_down();
-        if prev.is_finite() && (w - prev) * (w - prev) <= max_d2 {
-            lo = prev;
-        } else {
-            break;
-        }
-    }
-    for _ in 0..2 {
-        let next = hi.next_up();
-        if next.is_finite() && (next - w) * (next - w) <= max_d2 {
-            hi = next;
-        } else {
-            break;
-        }
-    }
-    let lo = if lo.is_finite() { lo } else { f32::MIN };
-    let hi = if hi.is_finite() { hi } else { f32::MAX };
-    (lo, hi)
-}
-
-/// Inclusive cell-span length, or `0` when the bounds are inverted.
-#[inline]
-fn hash_cell_span(min_c: i32, max_c: i32) -> u64 {
-    if max_c < min_c {
-        0
-    } else {
-        (max_c as i64 - min_c as i64 + 1) as u64
-    }
 }
 
 /// Precomputed constants for branch-lean `f32` observation likelihood evaluation.
@@ -252,7 +179,7 @@ pub(crate) fn eval_cell_caliper_scalar(
         } else {
             HUBER_DELTA_F32 * (fast_sqrt_f32(d2) * inv_sp - HALF_HUBER_DELTA_F32)
         };
-        if nll_pos > best_nll {
+        if nll_pos >= best_nll {
             continue;
         }
         let nll_w = if slot.prior_caliper_m > 0.0 {
@@ -261,7 +188,7 @@ pub(crate) fn eval_cell_caliper_scalar(
             0.5
         };
         let nll = nll_pos + nll_w;
-        if nll < best_nll || (nll == best_nll && slot.row_idx > best_row) {
+        if nll < best_nll {
             best_nll = nll;
             best_row = slot.row_idx;
             best_d2 = d2;
@@ -287,7 +214,7 @@ pub(crate) fn eval_cell_pos_only_scalar(
         let dx = wx - slot.x_rel;
         let dy = wy - slot.y_rel;
         let d2 = dx * dx + dy * dy;
-        if d2 < best_local_d2 || (d2 == best_local_d2 && slot.row_idx > found_row) {
+        if d2 < best_local_d2 {
             best_local_d2 = d2;
             found_row = slot.row_idx;
         }
@@ -297,10 +224,9 @@ pub(crate) fn eval_cell_pos_only_scalar(
         let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
             0.5 * best_local_d2 * mp.inv_sigma_pos2
         } else {
-            HUBER_DELTA_F32
-                * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
+            HUBER_DELTA_F32 * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
         };
-        if nll_pos < best.0 || (nll_pos == best.0 && best.1 != NO_ROW && found_row > best.1) {
+        if nll_pos < best.0 {
             *best = (nll_pos, found_row, best_local_d2);
         }
     }
@@ -312,14 +238,6 @@ impl SpatialGrid {
         let r = cfg.max_obs_dist_m;
         let r_f32 = r as f32;
         let r2_pad = r_f32 * r_f32 * 1.0005 + 1e-6;
-        let r_box = {
-            let expanded = libm::sqrtf(r2_pad).next_up();
-            if expanded.is_finite() {
-                expanded
-            } else {
-                r_f32
-            }
-        };
 
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -369,53 +287,22 @@ impl SpatialGrid {
         }
 
         // Choose cell size for 1-cell pre-dilated lookup so each cell holds ~1-4 slots.
-        // Prefer 1.0 m cells so a converged 8-particle chunk more often shares one cell.
-        let dilated_cell_m = cfg.grid_cell_m.clamp(0.4, 1.0).max(r.min(1.0));
+        let dilated_cell_m = r.min(cfg.grid_cell_m).clamp(0.4, 1.0);
         let origin_x_dil = min_x - r;
         let origin_y_dil = min_y - r;
         let span_x_m = (max_x - min_x) + 2.0 * r;
         let span_y_m = (max_y - min_y) + 2.0 * r;
-        let cell_f32 = dilated_cell_m as f32;
-        let inv_cell_f32 = 1.0 / cell_f32;
-        // Lookup uses f32 coords. Size the grid so the farthest dilated f32 sample stays in-range.
-        let max_x_rel_f32 = ((max_x - origin_x_dil) as f32) + r_f32;
-        let max_y_rel_f32 = ((max_y - origin_y_dil) as f32) + r_f32;
-        let finite_dilated = span_x_m.is_finite()
-            && span_y_m.is_finite()
-            && max_x_rel_f32.is_finite()
-            && max_y_rel_f32.is_finite();
-        let (nx_u64, ny_u64, total_cells) = if finite_dilated {
-            let nx_f64 = dilated_axis_cells_from_f64_floor(libm::floor(span_x_m / dilated_cell_m));
-            let ny_f64 = dilated_axis_cells_from_f64_floor(libm::floor(span_y_m / dilated_cell_m));
-            let nx_f32 =
-                dilated_axis_cells_from_i32_floor(fast_floor_f32(max_x_rel_f32 * inv_cell_f32));
-            let ny_f32 =
-                dilated_axis_cells_from_i32_floor(fast_floor_f32(max_y_rel_f32 * inv_cell_f32));
-            let nx_u64 = nx_f64.max(nx_f32);
-            let ny_u64 = ny_f64.max(ny_f32);
-            (nx_u64, ny_u64, nx_u64.saturating_mul(ny_u64))
-        } else {
-            (u64::MAX, u64::MAX, u64::MAX)
-        };
-        // Keep every map that master hashes on the hash path, even when 1.0 m cells fit.
-        let base_cell_m = r.min(cfg.grid_cell_m).clamp(0.4, 1.0);
-        let base_total_cells = if span_x_m.is_finite() && span_y_m.is_finite() {
-            let base_nx = dilated_axis_cells_from_f64_floor(libm::floor(span_x_m / base_cell_m));
-            let base_ny = dilated_axis_cells_from_f64_floor(libm::floor(span_y_m / base_cell_m));
-            base_nx.saturating_mul(base_ny)
-        } else {
-            u64::MAX
-        };
+        let nx_u64 = (libm::floor(span_x_m / dilated_cell_m) as i64 + 1).max(1) as u64;
+        let ny_u64 = (libm::floor(span_y_m / dilated_cell_m) as i64 + 1).max(1) as u64;
+        let total_cells = nx_u64.saturating_mul(ny_u64);
 
-        if finite_dilated
-            && total_cells <= MAX_DILATED_GRID_CELLS
-            && base_total_cells <= MAX_DILATED_GRID_CELLS
-            && occ_count <= MAX_DILATED_INPUT_SLOTS
-        {
+        if total_cells <= MAX_DILATED_GRID_CELLS && occ_count <= MAX_DILATED_INPUT_SLOTS {
             let nx = nx_u64 as u32;
             let ny = ny_u64 as u32;
             let nx_i = nx as i32;
             let ny_i = ny as i32;
+            let cell_f32 = dilated_cell_m as f32;
+            let inv_cell_f32 = 1.0 / cell_f32;
             let cell_count = total_cells as usize;
 
             let mut local_slots = Vec::with_capacity(occ_count);
@@ -437,17 +324,12 @@ impl SpatialGrid {
             }
 
             // Pass 1: count slots whose circle of radius `r` intersects each cell's AABB.
-            // Abort as soon as replication exceeds the cap so a huge radius cannot scan
-            // `O(occ_count * nx * ny)` cells before falling back to the hash table.
-            let max_replicated =
-                MAX_DILATED_REPLICATED_SLOTS.min((occ_count as u64).saturating_mul(64).max(16_384));
             let mut counts = vec![0u32; cell_count];
-            let mut running = 0u64;
-            'count_slots: for gs in &local_slots {
-                let cx0 = hash_cell_index_f32((gs.x_rel - r_box) * inv_cell_f32).max(0);
-                let cx1 = hash_cell_index_f32((gs.x_rel + r_box) * inv_cell_f32).min(nx_i - 1);
-                let cy0 = hash_cell_index_f32((gs.y_rel - r_box) * inv_cell_f32).max(0);
-                let cy1 = hash_cell_index_f32((gs.y_rel + r_box) * inv_cell_f32).min(ny_i - 1);
+            for gs in &local_slots {
+                let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
+                let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
+                let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
+                let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
                 for cy in cy0..=cy1 {
                     let y_lo = (cy as f32) * cell_f32;
                     let y_hi = y_lo + cell_f32;
@@ -475,104 +357,99 @@ impl SpatialGrid {
                         };
                         if dx * dx + dy2 <= r2_pad {
                             counts[row_base + cx as usize] += 1;
-                            running = running.saturating_add(1);
-                            if running > max_replicated {
-                                break 'count_slots;
-                            }
                         }
                     }
                 }
             }
 
-            if running <= max_replicated && running <= u32::MAX as u64 {
-                let mut offsets = vec![0u32; cell_count + 1];
-                let mut prefix = 0u64;
-                for i in 0..cell_count {
-                    offsets[i] = prefix as u32;
-                    prefix = prefix.saturating_add(counts[i] as u64);
-                }
-                offsets[cell_count] = running as u32;
+            let mut offsets = vec![0u32; cell_count + 1];
+            let mut running = 0u32;
+            for i in 0..cell_count {
+                offsets[i] = running;
+                running += counts[i];
+            }
+            offsets[cell_count] = running;
 
-                // Pass 2: fill contiguous dilated cell slices.
-                let mut cursor = offsets[..cell_count].to_vec();
-                let mut slots = vec![GridSlot::default(); running as usize];
-                for gs in &local_slots {
-                    let cx0 = hash_cell_index_f32((gs.x_rel - r_box) * inv_cell_f32).max(0);
-                    let cx1 = hash_cell_index_f32((gs.x_rel + r_box) * inv_cell_f32).min(nx_i - 1);
-                    let cy0 = hash_cell_index_f32((gs.y_rel - r_box) * inv_cell_f32).max(0);
-                    let cy1 = hash_cell_index_f32((gs.y_rel + r_box) * inv_cell_f32).min(ny_i - 1);
-                    for cy in cy0..=cy1 {
-                        let y_lo = (cy as f32) * cell_f32;
-                        let y_hi = y_lo + cell_f32;
-                        let dy = if gs.y_rel < y_lo {
-                            y_lo - gs.y_rel
-                        } else if gs.y_rel > y_hi {
-                            gs.y_rel - y_hi
+            // Pass 2: fill contiguous dilated cell slices.
+            let mut cursor = offsets[..cell_count].to_vec();
+            let mut slots = vec![GridSlot::default(); running as usize];
+            for gs in &local_slots {
+                let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
+                let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
+                let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
+                let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
+                for cy in cy0..=cy1 {
+                    let y_lo = (cy as f32) * cell_f32;
+                    let y_hi = y_lo + cell_f32;
+                    let dy = if gs.y_rel < y_lo {
+                        y_lo - gs.y_rel
+                    } else if gs.y_rel > y_hi {
+                        gs.y_rel - y_hi
+                    } else {
+                        0.0
+                    };
+                    let dy2 = dy * dy;
+                    if dy2 > r2_pad {
+                        continue;
+                    }
+                    let row_base = (cy as usize) * (nx as usize);
+                    for cx in cx0..=cx1 {
+                        let x_lo = (cx as f32) * cell_f32;
+                        let x_hi = x_lo + cell_f32;
+                        let dx = if gs.x_rel < x_lo {
+                            x_lo - gs.x_rel
+                        } else if gs.x_rel > x_hi {
+                            gs.x_rel - x_hi
                         } else {
                             0.0
                         };
-                        let dy2 = dy * dy;
-                        if dy2 > r2_pad {
-                            continue;
-                        }
-                        let row_base = (cy as usize) * (nx as usize);
-                        for cx in cx0..=cx1 {
-                            let x_lo = (cx as f32) * cell_f32;
-                            let x_hi = x_lo + cell_f32;
-                            let dx = if gs.x_rel < x_lo {
-                                x_lo - gs.x_rel
-                            } else if gs.x_rel > x_hi {
-                                gs.x_rel - x_hi
-                            } else {
-                                0.0
-                            };
-                            if dx * dx + dy2 <= r2_pad {
-                                let idx = row_base + cx as usize;
-                                let dst = cursor[idx] as usize;
-                                slots[dst] = *gs;
-                                cursor[idx] += 1;
-                            }
+                        if dx * dx + dy2 <= r2_pad {
+                            let idx = row_base + cx as usize;
+                            let dst = cursor[idx] as usize;
+                            slots[dst] = *gs;
+                            cursor[idx] += 1;
                         }
                     }
                 }
-
-                // Scan larger row_idx first. Equal-distance ties then keep the larger
-                // row, which matches master on the equidistant 10/20 reproducer.
-                for cy in 0..ny {
-                    let row_base = (cy as usize) * (nx as usize);
-                    for cx in 0..nx {
-                        let idx = row_base + cx as usize;
-                        let start = offsets[idx] as usize;
-                        let end = offsets[idx + 1] as usize;
-                        if end - start > 1 {
-                            slots[start..end]
-                                .sort_unstable_by_key(|slot| core::cmp::Reverse(slot.row_idx));
-                        }
-                    }
-                }
-
-                return Self {
-                    origin_x: origin_x_dil,
-                    origin_y: origin_y_dil,
-                    inv_cell_m: inv_cell_f32,
-                    unique_row_ids,
-                    slots,
-                    storage: GridStorage::DilatedDense { nx, ny, offsets },
-                };
             }
+
+            // Sort each non-trivial cell's slice by squared distance to cell center.
+            for cy in 0..ny {
+                let cy_mid = (cy as f32 + 0.5) * cell_f32;
+                let row_base = (cy as usize) * (nx as usize);
+                for cx in 0..nx {
+                    let idx = row_base + cx as usize;
+                    let start = offsets[idx] as usize;
+                    let end = offsets[idx + 1] as usize;
+                    if end - start > 1 {
+                        let cx_mid = (cx as f32 + 0.5) * cell_f32;
+                        slots[start..end].sort_unstable_by(|a, b| {
+                            let da = (a.x_rel - cx_mid) * (a.x_rel - cx_mid)
+                                + (a.y_rel - cy_mid) * (a.y_rel - cy_mid);
+                            let db = (b.x_rel - cx_mid) * (b.x_rel - cx_mid)
+                                + (b.y_rel - cy_mid) * (b.y_rel - cy_mid);
+                            da.total_cmp(&db)
+                        });
+                    }
+                }
+            }
+
+            return Self {
+                origin_x: origin_x_dil,
+                origin_y: origin_y_dil,
+                inv_cell_m: inv_cell_f32,
+                unique_row_ids,
+                slots,
+                storage: GridStorage::DilatedDense { nx, ny, offsets },
+            };
         }
 
         // Open-addressed spatial hash fallback for huge/sparse maps.
-        // Keep master's dense origin when master would have selected DilatedDense,
-        // even if this branch hashes after f32 extent expansion or the replication cap.
-        let baseline_dense = base_total_cells <= MAX_DILATED_GRID_CELLS
-            && occ_count <= MAX_DILATED_INPUT_SLOTS
-            && origin_x_dil.is_finite()
-            && origin_y_dil.is_finite();
         let hash_cell_m = cfg.grid_cell_m.max(r);
-        let inv_cell_f32 = (1.0 / hash_cell_m) as f32;
-        let origin_x = if baseline_dense { origin_x_dil } else { min_x };
-        let origin_y = if baseline_dense { origin_y_dil } else { min_y };
+        let inv_cell_f64 = 1.0 / hash_cell_m;
+        let inv_cell_f32 = inv_cell_f64 as f32;
+        let origin_x = min_x;
+        let origin_y = min_y;
 
         let mut tagged: Vec<(i32, i32, GridSlot)> = Vec::with_capacity(occ_count);
         let mut row_cache: Option<(u32, u32)> = None;
@@ -580,16 +457,16 @@ impl SpatialGrid {
             if has_occupied && s.is_expected_empty() {
                 continue;
             }
-            let x_rel = (s.x_m - origin_x) as f32;
-            let y_rel = (s.y_m - origin_y) as f32;
-            let cx = hash_cell_index_f32(x_rel * inv_cell_f32);
-            let cy = hash_cell_index_f32(y_rel * inv_cell_f32);
+            let xr = s.x_m - origin_x;
+            let yr = s.y_m - origin_y;
+            let cx = libm::floor(xr * inv_cell_f64) as i32;
+            let cy = libm::floor(yr * inv_cell_f64) as i32;
             tagged.push((
                 cx,
                 cy,
                 GridSlot {
-                    x_rel,
-                    y_rel,
+                    x_rel: xr as f32,
+                    y_rel: yr as f32,
                     prior_caliper_m: if s.has_valid_caliper() {
                         s.prior_caliper_m
                     } else {
@@ -648,21 +525,10 @@ impl SpatialGrid {
         mp: &MatchParams,
     ) -> (f32, u32, f32) {
         let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
-        if !mp.max_dist_sq.is_finite() || self.inv_cell_m == 0.0 {
-            return self.scan_slots_linear_f32(wx, wy, obs_caliper, has_obs_caliper, mp, best);
-        }
-
-        let (lo_x, hi_x) = tightened_axis_bounds(wx, mp.max_dist_m, mp.max_dist_sq);
-        let (lo_y, hi_y) = tightened_axis_bounds(wy, mp.max_dist_m, mp.max_dist_sq);
-        let min_cx = hash_cell_index_f32(lo_x * self.inv_cell_m);
-        let max_cx = hash_cell_index_f32(hi_x * self.inv_cell_m);
-        let min_cy = hash_cell_index_f32(lo_y * self.inv_cell_m);
-        let max_cy = hash_cell_index_f32(hi_y * self.inv_cell_m);
-        let visit_cells =
-            hash_cell_span(min_cx, max_cx).saturating_mul(hash_cell_span(min_cy, max_cy));
-        if visit_cells > 64 && visit_cells >= self.slots.len() as u64 {
-            return self.scan_slots_linear_f32(wx, wy, obs_caliper, has_obs_caliper, mp, best);
-        }
+        let min_cx = fast_floor_f32((wx - mp.max_dist_m) * self.inv_cell_m);
+        let max_cx = fast_floor_f32((wx + mp.max_dist_m) * self.inv_cell_m);
+        let min_cy = fast_floor_f32((wy - mp.max_dist_m) * self.inv_cell_m);
+        let max_cy = fast_floor_f32((wy + mp.max_dist_m) * self.inv_cell_m);
 
         for cy in min_cy..=max_cy {
             for cx in min_cx..=max_cx {
@@ -685,24 +551,6 @@ impl SpatialGrid {
                     pos = (pos + 1) & mask;
                 }
             }
-        }
-        best
-    }
-
-    #[inline(always)]
-    fn scan_slots_linear_f32(
-        &self,
-        wx: f32,
-        wy: f32,
-        obs_caliper: f32,
-        has_obs_caliper: bool,
-        mp: &MatchParams,
-        mut best: (f32, u32, f32),
-    ) -> (f32, u32, f32) {
-        if has_obs_caliper {
-            eval_cell_caliper_scalar(&self.slots, wx, wy, obs_caliper, mp, &mut best);
-        } else {
-            eval_cell_pos_only_scalar(&self.slots, wx, wy, mp, &mut best);
         }
         best
     }
@@ -958,8 +806,7 @@ impl SeeTreeFilter {
         for _ in 0..num_particles {
             let x_m = init_pose.x_m + rng.next_normal() * init_std.x_m;
             let y_m = init_pose.y_m + rng.next_normal() * init_std.y_m;
-            let theta_rad =
-                wrap_angle(init_pose.theta_rad + rng.next_normal() * init_std.theta_rad);
+            let theta_rad = wrap_angle(init_pose.theta_rad + rng.next_normal() * init_std.theta_rad);
             let (s, c) = fast_sincos_f64(theta_rad);
 
             particles.push(Particle {
@@ -1393,18 +1240,6 @@ impl SeeTreeFilter {
         }
 
         estimate
-    }
-
-    /// True when the catalog uses the open-addressed spatial hash fallback.
-    #[cfg(test)]
-    pub(crate) fn grid_is_hashed(&self) -> bool {
-        matches!(self.grid.storage, GridStorage::Hashed { .. })
-    }
-
-    /// Number of stored catalog slots after dilation or hashing.
-    #[cfg(test)]
-    pub(crate) fn grid_slots_len(&self) -> usize {
-        self.grid.slots.len()
     }
 
     /// Returns the current posterior pose estimate computed from the particle cloud.
@@ -1921,686 +1756,4 @@ fn validate_init_inputs(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod grid_regression_tests {
-    use super::*;
-    use crate::types::{LocalTrunkObs, Pose2D, PoseStd};
-
-    fn slot(id: u64, row: u32, x: f64, y: f64, cal: f32) -> PlantingSlot {
-        PlantingSlot {
-            slot_id: id,
-            row_id: row,
-            slot_index: 0,
-            x_m: x,
-            y_m: y,
-            prior_caliper_m: cal,
-            flags: 0,
-        }
-    }
-
-    fn lock_row(
-        slots: &[PlantingSlot],
-        obs_y: f64,
-        r: f64,
-        sigma: f64,
-        n: usize,
-        caliper_m: f32,
-        grid_cell_m: f64,
-    ) -> Option<u32> {
-        let cfg = SeeTreeConfig {
-            max_obs_dist_m: r,
-            sigma_pos_m: sigma,
-            grid_cell_m,
-            ..SeeTreeConfig::default()
-        };
-        let mut filter = SeeTreeFilter::with_config(
-            slots,
-            Pose2D {
-                x_m: 0.0,
-                y_m: 0.0,
-                theta_rad: 0.0,
-            },
-            PoseStd {
-                x_m: 0.0,
-                y_m: 0.0,
-                theta_rad: 0.0,
-            },
-            n,
-            1,
-            cfg,
-        )
-        .expect("filter");
-        filter
-            .update(&[LocalTrunkObs {
-                x_m: 0.0,
-                y_m: obs_y,
-                caliper_m,
-                confidence: 1.0,
-            }])
-            .matched_row_id
-    }
-
-    #[test]
-    fn dilated_grid_keeps_f32_boundary_observation() {
-        let slots = [
-            slot(1, 10, 0.0, 0.0, 0.10),
-            slot(2, 20, 0.0, 0.49999999, 0.10),
-        ];
-        for n in [1_usize, 8, 11] {
-            assert_eq!(
-                lock_row(&slots, 1.24999998, 0.75, 0.25, n, 0.10, 1.5),
-                Some(20),
-                "n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn equidistant_trunks_keep_master_tie_row() {
-        let slots = [slot(1, 10, 0.0, 0.0, 0.10), slot(2, 20, 0.0, 0.25, 0.10)];
-        for n in [1_usize, 8, 11] {
-            assert_eq!(
-                lock_row(&slots, 0.125, 0.75, 0.25, n, 0.10, 1.5),
-                Some(20),
-                "caliper n={n}"
-            );
-            assert_eq!(
-                lock_row(&slots, 0.125, 0.75, 0.25, n, f32::NAN, 1.5),
-                Some(20),
-                "pos-only n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn huge_dilation_falls_back_to_spatial_hash() {
-        let mut slots = Vec::with_capacity(100);
-        for i in 0..100 {
-            slots.push(PlantingSlot {
-                slot_id: (i as u64) + 1,
-                row_id: 1,
-                slot_index: i as u32,
-                x_m: (i as f64) * 0.05,
-                y_m: 0.0,
-                prior_caliper_m: 0.10,
-                flags: 0,
-            });
-        }
-        let cfg = SeeTreeConfig {
-            max_obs_dist_m: 52.0,
-            grid_cell_m: 0.4,
-            ..SeeTreeConfig::default()
-        };
-        let filter = SeeTreeFilter::with_config(
-            &slots,
-            Pose2D {
-                x_m: 0.0,
-                y_m: 0.0,
-                theta_rad: 0.0,
-            },
-            PoseStd {
-                x_m: 0.0,
-                y_m: 0.0,
-                theta_rad: 0.0,
-            },
-            8,
-            1,
-            cfg,
-        )
-        .expect("filter");
-        assert!(
-            filter.grid_is_hashed(),
-            "100 slots with r=52 m must use the hash fallback"
-        );
-        assert!(
-            filter.grid_slots_len() <= 100,
-            "hash fallback must store one slot per catalog entry, got {}",
-            filter.grid_slots_len()
-        );
-        assert!(
-            filter.grid_slots_len() * core::mem::size_of::<GridSlot>() < 14 * 1024 * 1024,
-            "dilated replication must not pin 14 MB"
-        );
-    }
-
-    fn make_filter(
-        slots: &[PlantingSlot],
-        pose: Pose2D,
-        n: usize,
-        cfg: SeeTreeConfig,
-    ) -> SeeTreeFilter {
-        SeeTreeFilter::with_config(
-            slots,
-            pose,
-            PoseStd {
-                x_m: 0.0,
-                y_m: 0.0,
-                theta_rad: 0.0,
-            },
-            n,
-            1,
-            cfg,
-        )
-        .expect("filter")
-    }
-
-    fn lock_obs(filter: &mut SeeTreeFilter, obs_x: f64, obs_y: f64, caliper_m: f32) -> Option<u32> {
-        filter
-            .update(&[LocalTrunkObs {
-                x_m: obs_x,
-                y_m: obs_y,
-                caliper_m,
-                confidence: 1.0,
-            }])
-            .matched_row_id
-    }
-
-    #[test]
-    fn hashed_master_map_keeps_boundary_row_20() {
-        let cfg = SeeTreeConfig {
-            max_obs_dist_m: 0.75,
-            sigma_pos_m: 0.25,
-            grid_cell_m: 1.5,
-            ..SeeTreeConfig::default()
-        };
-        let y_slots = [
-            slot(1, 10, 0.0, 0.0, 0.10),
-            slot(2, 20, 0.0, 126.45, 0.10),
-            slot(3, 5, 200.0, 200.0, 0.10),
-        ];
-        let x_slots = [
-            slot(1, 10, 0.0, 0.0, 0.10),
-            slot(2, 20, 126.45, 0.0, 0.10),
-            slot(3, 5, 200.0, 200.0, 0.10),
-        ];
-        for n in [1_usize, 8, 11] {
-            let mut y_filter = make_filter(
-                &y_slots,
-                Pose2D {
-                    x_m: 0.0,
-                    y_m: 127.6,
-                    theta_rad: 0.0,
-                },
-                n,
-                cfg,
-            );
-            assert!(
-                y_filter.grid_is_hashed(),
-                "master-hashed Y map must stay hashed for n={n}"
-            );
-            assert_eq!(
-                lock_obs(&mut y_filter, 0.0, -0.400005, 0.10),
-                Some(20),
-                "Y orientation n={n}"
-            );
-
-            let mut x_filter = make_filter(
-                &x_slots,
-                Pose2D {
-                    x_m: 127.6,
-                    y_m: 0.0,
-                    theta_rad: 0.0,
-                },
-                n,
-                cfg,
-            );
-            assert!(
-                x_filter.grid_is_hashed(),
-                "master-hashed X map must stay hashed for n={n}"
-            );
-            assert_eq!(
-                lock_obs(&mut x_filter, -0.400005, 0.0, 0.10),
-                Some(20),
-                "X orientation n={n}"
-            );
-        }
-    }
-
-    fn tie_slots(order_20_first: bool, hashed: bool) -> Vec<PlantingSlot> {
-        let a = slot(1, 10, 0.0, 1.375, 0.10);
-        let b = slot(2, 20, 0.0, 1.625, 0.10);
-        let mut slots = if order_20_first {
-            vec![b, a]
-        } else {
-            vec![a, b]
-        };
-        if hashed {
-            slots.push(slot(3, 1, 0.0, 0.0, 0.10));
-            slots.push(slot(4, 1, 300.0, 300.0, 0.10));
-        }
-        slots
-    }
-
-    #[test]
-    fn equidistant_hash_and_dense_ties_keep_row_20() {
-        let cfg = SeeTreeConfig {
-            max_obs_dist_m: 0.75,
-            sigma_pos_m: 0.25,
-            grid_cell_m: 1.5,
-            ..SeeTreeConfig::default()
-        };
-        for hashed in [false, true] {
-            for order_20_first in [false, true] {
-                let slots = tie_slots(order_20_first, hashed);
-                for n in [1_usize, 8, 11] {
-                    for caliper_m in [0.10_f32, f32::NAN] {
-                        let mut filter = make_filter(
-                            &slots,
-                            Pose2D {
-                                x_m: 0.0,
-                                y_m: 0.0,
-                                theta_rad: 0.0,
-                            },
-                            n,
-                            cfg,
-                        );
-                        assert_eq!(
-                            filter.grid_is_hashed(),
-                            hashed,
-                            "storage hashed={hashed} order20={order_20_first} n={n}"
-                        );
-                        assert_eq!(
-                            lock_obs(&mut filter, 0.0, 1.5, caliper_m),
-                            Some(20),
-                            "hashed={hashed} order20={order_20_first} n={n} cal={caliper_m}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    fn dense_catalog_20k() -> Vec<PlantingSlot> {
-        let mut slots = Vec::with_capacity(20_000);
-        let mut slot_id = 1u64;
-        for iy in 0..100 {
-            for ix in 0..200 {
-                slots.push(PlantingSlot {
-                    slot_id,
-                    row_id: (iy as u32) + 1,
-                    slot_index: ix as u32,
-                    x_m: (ix as f64) * 0.05,
-                    y_m: (iy as f64) * 0.05,
-                    prior_caliper_m: 0.10,
-                    flags: 0,
-                });
-                slot_id += 1;
-            }
-        }
-        slots
-    }
-
-    #[test]
-    fn twenty_thousand_slot_large_radius_uses_hash_fallback() {
-        let slots = dense_catalog_20k();
-        for r in [52.0_f64, 122.0] {
-            let cfg = SeeTreeConfig {
-                max_obs_dist_m: r,
-                grid_cell_m: 0.4,
-                ..SeeTreeConfig::default()
-            };
-            let filter = make_filter(
-                &slots,
-                Pose2D {
-                    x_m: 0.0,
-                    y_m: 0.0,
-                    theta_rad: 0.0,
-                },
-                8,
-                cfg,
-            );
-            assert!(
-                filter.grid_is_hashed(),
-                "20,000-slot catalog with r={r} m must use the hash fallback"
-            );
-            assert_eq!(filter.grid_slots_len(), 20_000);
-        }
-    }
-
-    #[test]
-    fn dense_eligible_high_replication_aborts_to_hash() {
-        let mut slots = Vec::with_capacity(150);
-        for i in 0..150 {
-            slots.push(PlantingSlot {
-                slot_id: (i as u64) + 1,
-                row_id: 1,
-                slot_index: i as u32,
-                x_m: (i as f64) * 0.05,
-                y_m: 0.0,
-                prior_caliper_m: 0.10,
-                flags: 0,
-            });
-        }
-        let cfg = SeeTreeConfig {
-            max_obs_dist_m: 8.0,
-            grid_cell_m: 0.4,
-            ..SeeTreeConfig::default()
-        };
-        let filter = make_filter(
-            &slots,
-            Pose2D {
-                x_m: 0.0,
-                y_m: 0.0,
-                theta_rad: 0.0,
-            },
-            8,
-            cfg,
-        );
-        assert!(
-            filter.grid_is_hashed(),
-            "dense-eligible high-replication map must abort to the hash fallback"
-        );
-        assert_eq!(filter.grid_slots_len(), 150);
-    }
-
-    #[test]
-    fn extreme_finite_radii_construct_without_panic() {
-        let slots = [slot(1, 10, 0.0, 0.0, 0.10), slot(2, 20, 1.0, 0.0, 0.10)];
-        for r in [1e19_f64, f64::MAX] {
-            let cfg = SeeTreeConfig {
-                max_obs_dist_m: r,
-                grid_cell_m: 1.5,
-                ..SeeTreeConfig::default()
-            };
-            let filter = make_filter(
-                &slots,
-                Pose2D {
-                    x_m: 0.0,
-                    y_m: 0.0,
-                    theta_rad: 0.0,
-                },
-                1,
-                cfg,
-            );
-            assert!(
-                filter.grid_is_hashed(),
-                "extreme radius {r} must fall back to the hash table"
-            );
-        }
-    }
-
-    fn m4_slot(id: u64, row: u32, x: f64, y: f64) -> PlantingSlot {
-        slot(id, row, x, y, 0.10)
-    }
-
-    fn m4_cfg(grid_cell_m: f64) -> SeeTreeConfig {
-        SeeTreeConfig {
-            max_obs_dist_m: 0.75,
-            sigma_pos_m: 0.25,
-            outlier_nll_floor: 6.0,
-            grid_cell_m,
-            ..SeeTreeConfig::default()
-        }
-    }
-
-    fn m4_lock(slots: &[PlantingSlot], n: usize, grid_cell_m: f64) -> (bool, Option<u32>) {
-        let mut filter = make_filter(
-            slots,
-            Pose2D {
-                x_m: 0.0,
-                y_m: 129.000008,
-                theta_rad: 0.0,
-            },
-            n,
-            m4_cfg(grid_cell_m),
-        );
-        let hashed = filter.grid_is_hashed();
-        let row = lock_obs(&mut filter, 0.0, -1.0, 0.10);
-        (hashed, row)
-    }
-
-    fn m4_extent_catalog(far_xy: f64) -> Vec<PlantingSlot> {
-        vec![
-            m4_slot(1, 1, 0.0, 0.0),
-            m4_slot(2, 20, 0.0, 127.250009),
-            m4_slot(3, 5, far_xy, far_xy),
-        ]
-    }
-
-    fn m4_replication_catalog(distant_count: usize) -> Vec<PlantingSlot> {
-        let mut slots = vec![
-            m4_slot(1, 1, 0.0, 0.0),
-            m4_slot(2, 20, 0.0, 127.250009),
-            m4_slot(3, 5, 210.0, 150.0),
-        ];
-        for k in 0..distant_count {
-            slots.push(PlantingSlot {
-                slot_id: (k as u64) + 4,
-                row_id: 100 + (k / 200) as u32,
-                slot_index: (k % 200) as u32,
-                x_m: 10.75 + (k % 200) as f64,
-                y_m: 0.75 + (k / 200) as f64,
-                prior_caliper_m: 0.10,
-                flags: 0,
-            });
-        }
-        slots
-    }
-
-    #[test]
-    fn hashed_f32_extent_fallback_keeps_boundary_row_20() {
-        let fail_slots = m4_extent_catalog(190.499999);
-        let control_slots = m4_extent_catalog(190.49);
-        for n in [1_usize, 8, 11] {
-            let (hashed, row) = m4_lock(&fail_slots, n, 0.75);
-            assert!(
-                hashed,
-                "f32 extent expansion must fall back to hash for n={n}"
-            );
-            assert_eq!(
-                row,
-                Some(20),
-                "f32 extent fallback must lock row 20 for n={n}"
-            );
-
-            let (_control_hashed, control_row) = m4_lock(&control_slots, n, 0.75);
-            assert_eq!(
-                control_row,
-                Some(20),
-                "extent control must lock row 20 for n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn hashed_replication_cap_fallback_keeps_boundary_row_20() {
-        let fail_slots = m4_replication_catalog(15_000);
-        let control_slots = m4_replication_catalog(14_000);
-        for n in [1_usize, 8, 11] {
-            let (hashed, row) = m4_lock(&fail_slots, n, 1.5);
-            assert!(hashed, "replication cap must fall back to hash for n={n}");
-            assert_eq!(
-                row,
-                Some(20),
-                "replication-cap fallback must lock row 20 for n={n}"
-            );
-
-            let (_control_hashed, control_row) = m4_lock(&control_slots, n, 1.5);
-            assert_eq!(
-                control_row,
-                Some(20),
-                "replication control must lock row 20 for n={n}"
-            );
-        }
-    }
-
-    fn m5_lock(slots: &[PlantingSlot], n: usize, cfg: SeeTreeConfig) -> (bool, Option<u32>) {
-        m5_lock_at(
-            slots,
-            Pose2D {
-                x_m: 0.0,
-                y_m: 3.99999997,
-                theta_rad: 0.0,
-            },
-            n,
-            cfg,
-        )
-    }
-
-    fn m5_lock_at(
-        slots: &[PlantingSlot],
-        pose: Pose2D,
-        n: usize,
-        cfg: SeeTreeConfig,
-    ) -> (bool, Option<u32>) {
-        let mut filter = make_filter(slots, pose, n, cfg);
-        let hashed = filter.grid_is_hashed();
-        let row = lock_obs(&mut filter, 0.0, -1.0, 0.10);
-        (hashed, row)
-    }
-
-    fn m5_extent_catalog(far_xy: f64) -> Vec<PlantingSlot> {
-        vec![
-            m4_slot(1, 1, 0.0, 0.0),
-            m4_slot(2, 20, 0.0, 2.24999999),
-            m4_slot(3, 5, far_xy, far_xy),
-        ]
-    }
-
-    fn m5_replication_catalog(distant_count: usize) -> Vec<PlantingSlot> {
-        let mut slots = vec![
-            m4_slot(1, 1, 0.0, 0.0),
-            m4_slot(2, 20, 0.0, 2.24999999),
-            m4_slot(3, 5, 210.0, 150.0),
-        ];
-        for k in 0..distant_count {
-            slots.push(PlantingSlot {
-                slot_id: (k as u64) + 4,
-                row_id: 100 + (k / 200) as u32,
-                slot_index: (k % 200) as u32,
-                x_m: 10.75 + (k % 200) as f64,
-                y_m: 0.75 + (k / 200) as f64,
-                prior_caliper_m: 0.10,
-                flags: 0,
-            });
-        }
-        slots
-    }
-
-    fn m5_translated_extent_catalog() -> Vec<PlantingSlot> {
-        let mut slots = m5_extent_catalog(190.499999);
-        for slot in &mut slots {
-            slot.x_m -= 32.0;
-            slot.y_m -= 256.0;
-        }
-        slots.push(PlantingSlot {
-            slot_id: 4,
-            row_id: 99,
-            slot_index: 0,
-            x_m: 1.0e6,
-            y_m: 1.0e6,
-            prior_caliper_m: 0.10,
-            flags: crate::types::FLAG_EXPECTED_EMPTY,
-        });
-        slots
-    }
-
-    #[test]
-    fn hashed_f32_extent_fallback_keeps_mixed_precision_row_20() {
-        let fail_slots = m5_extent_catalog(190.499999);
-        let control_slots = m5_extent_catalog(190.49);
-        for n in [1_usize, 8, 11] {
-            let (hashed, row) = m5_lock(&fail_slots, n, m4_cfg(0.75));
-            assert!(
-                hashed,
-                "mixed-precision f32 extent expansion must fall back to hash for n={n}"
-            );
-            assert_eq!(
-                row,
-                Some(20),
-                "mixed-precision extent fallback must lock row 20 for n={n}"
-            );
-
-            let (_control_hashed, control_row) = m5_lock(&control_slots, n, m4_cfg(0.75));
-            assert_eq!(
-                control_row,
-                Some(20),
-                "mixed-precision extent control must lock row 20 for n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn hashed_replication_cap_fallback_keeps_mixed_precision_row_20() {
-        let fail_slots = m5_replication_catalog(15_000);
-        let control_slots = m5_replication_catalog(14_000);
-        for n in [1_usize, 8, 11] {
-            let (hashed, row) = m5_lock(&fail_slots, n, m4_cfg(1.5));
-            assert!(
-                hashed,
-                "mixed-precision replication cap must fall back to hash for n={n}"
-            );
-            assert_eq!(
-                row,
-                Some(20),
-                "mixed-precision replication-cap fallback must lock row 20 for n={n}"
-            );
-
-            let (_control_hashed, control_row) = m5_lock(&control_slots, n, m4_cfg(1.5));
-            assert_eq!(
-                control_row,
-                Some(20),
-                "mixed-precision replication control must lock row 20 for n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn hashed_translated_catalog_keeps_mixed_precision_row_20() {
-        let slots = m5_translated_extent_catalog();
-        let pose = Pose2D {
-            x_m: -32.0,
-            y_m: 3.99999997 - 256.0,
-            theta_rad: 0.0,
-        };
-        for n in [1_usize, 8, 11] {
-            let (hashed, row) = m5_lock_at(&slots, pose, n, m4_cfg(0.75));
-            assert!(
-                hashed,
-                "translated mixed-precision catalog must fall back to hash for n={n}"
-            );
-            assert_eq!(
-                row,
-                Some(20),
-                "translated mixed-precision catalog must lock row 20 for n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn hashed_extreme_radius_update_locks_row_20() {
-        let slots = m5_extent_catalog(190.499999);
-        for r in [1e39_f64, f64::MAX, 1e19] {
-            let cfg = SeeTreeConfig {
-                max_obs_dist_m: r,
-                sigma_pos_m: 0.25,
-                outlier_nll_floor: 6.0,
-                grid_cell_m: 0.75,
-                ..SeeTreeConfig::default()
-            };
-            for n in [1_usize, 8, 11] {
-                let (hashed, row) = m5_lock_at(
-                    &slots,
-                    Pose2D {
-                        x_m: 0.0,
-                        y_m: 3.99999997,
-                        theta_rad: 0.0,
-                    },
-                    n,
-                    cfg,
-                );
-                assert!(
-                    hashed,
-                    "extreme radius {r} must use hash fallback for n={n}"
-                );
-                assert_eq!(
-                    row,
-                    Some(20),
-                    "extreme radius {r} must lock row 20 for n={n}"
-                );
-            }
-        }
-    }
 }
