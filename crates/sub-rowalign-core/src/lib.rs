@@ -290,8 +290,22 @@ pub fn align_row(
     detections: &[TrunkDetection],
     cfg: &AlignConfig,
 ) -> Result<RowAlignResult, AlignError> {
-    let mut ws = RowAlignWorkspace::with_capacity(slots.len(), detections.len());
-    align_row_with_scratch(slots, detections, cfg, &mut ws)
+    #[cfg(feature = "std")]
+    {
+        std::thread_local! {
+            static ALIGN_WS: std::cell::RefCell<RowAlignWorkspace> =
+                std::cell::RefCell::new(RowAlignWorkspace::new());
+        }
+        ALIGN_WS.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            align_row_with_scratch(slots, detections, cfg, &mut ws)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut ws = RowAlignWorkspace::with_capacity(slots.len(), detections.len());
+        align_row_with_scratch(slots, detections, cfg, &mut ws)
+    }
 }
 
 /// Aligns detected trunk landmarks against a surveyed planting row, reusing all intermediate

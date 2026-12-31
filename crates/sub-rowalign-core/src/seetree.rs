@@ -67,11 +67,7 @@ struct HashBucket {
 enum GridStorage {
     /// Pre-dilated 1-cell dense grid: cell `(cx, cy)` directly contains every `GridSlot` whose
     /// Euclidean distance to the cell AABB is `<= max_obs_dist_m`.
-    DilatedDense {
-        nx: u32,
-        ny: u32,
-        offsets: Vec<u32>,
-    },
+    DilatedDense { nx: u32, ny: u32, offsets: Vec<u32> },
     /// Open-addressed 2D spatial hash fallback for very large or sparse maps.
     Hashed {
         mask: usize,
@@ -224,7 +220,8 @@ pub(crate) fn eval_cell_pos_only_scalar(
         let nll_pos = if best_local_d2 <= mp.huber_pos_sq {
             0.5 * best_local_d2 * mp.inv_sigma_pos2
         } else {
-            HUBER_DELTA_F32 * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
+            HUBER_DELTA_F32
+                * (fast_sqrt_f32(best_local_d2) * mp.inv_sigma_pos - HALF_HUBER_DELTA_F32)
         };
         if nll_pos < best.0 {
             *best = (nll_pos, found_row, best_local_d2);
@@ -287,7 +284,8 @@ impl SpatialGrid {
         }
 
         // Choose cell size for 1-cell pre-dilated lookup so each cell holds ~1-4 slots.
-        let dilated_cell_m = r.min(cfg.grid_cell_m).clamp(0.4, 1.0);
+        // Prefer 1.0 m cells so a converged 8-particle chunk more often shares one cell.
+        let dilated_cell_m = cfg.grid_cell_m.clamp(0.4, 1.0).max(r.min(1.0));
         let origin_x_dil = min_x - r;
         let origin_y_dil = min_y - r;
         let span_x_m = (max_x - min_x) + 2.0 * r;
@@ -806,7 +804,8 @@ impl SeeTreeFilter {
         for _ in 0..num_particles {
             let x_m = init_pose.x_m + rng.next_normal() * init_std.x_m;
             let y_m = init_pose.y_m + rng.next_normal() * init_std.y_m;
-            let theta_rad = wrap_angle(init_pose.theta_rad + rng.next_normal() * init_std.theta_rad);
+            let theta_rad =
+                wrap_angle(init_pose.theta_rad + rng.next_normal() * init_std.theta_rad);
             let (s, c) = fast_sincos_f64(theta_rad);
 
             particles.push(Particle {
