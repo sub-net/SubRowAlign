@@ -2,6 +2,13 @@
 
 All notable changes to SubRowAlign are documented in this file.
 
+## [0.1.2] - 2026-12-31
+
+### Fixed
+- **Release CI (`.forgejo/workflows/release-deb.yml`)**:
+  - Aligned the `Mirror release and assets to GitHub` step `if:` gate (`success() && github.event_name == 'push' && github.ref_type == 'tag'`) with `Publish Forgejo Release and attach assets`, ensuring `workflow_dispatch` stays a build/verify dry-run and cannot mirror to GitHub while skipping Forgejo.
+  - Published byte-identical Debian packages (`sub-rowalign`, `libsubrowalign0`, `libsubrowalign-dev`) and `SHA256SUMS` to both Forgejo and GitHub releases on tag push.
+
 ## [0.1.1] - 2026-12-30
 
 Hardening release addressing all confirmed findings from the independent dual-model review (`gpt-6.3-astra` and `grok-4.7`).

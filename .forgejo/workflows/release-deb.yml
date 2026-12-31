@@ -543,7 +543,7 @@ jobs:
           PY
 
       - name: Mirror release and assets to GitHub
-        if: success()
+        if: success() && github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_RELEASE_MIRROR_TOKEN: ${{ secrets.GH_RELEASE_MIRROR_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}

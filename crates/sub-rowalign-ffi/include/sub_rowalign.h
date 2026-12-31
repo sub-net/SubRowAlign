@@ -16,8 +16,8 @@ extern "C" {
 
 #define SUB_ROWALIGN_VERSION_MAJOR 0
 #define SUB_ROWALIGN_VERSION_MINOR 1
-#define SUB_ROWALIGN_VERSION_PATCH 1
-#define SUB_ROWALIGN_VERSION_STRING "0.1.1"
+#define SUB_ROWALIGN_VERSION_PATCH 2
+#define SUB_ROWALIGN_VERSION_STRING "0.1.2"
 
 /* PlantingSlot attribute bitmask flags. */
 #define SUB_ROWALIGN_FLAG_EXPECTED_EMPTY ((uint8_t)1u)
