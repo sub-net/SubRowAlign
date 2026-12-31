@@ -1225,3 +1225,323 @@ fn seetree_equidistant_trunks_keep_master_row_20() {
         );
     }
 }
+
+fn lock_matched_row_at(
+    slots: &[PlantingSlot],
+    pose: Pose2D,
+    obs_x: f64,
+    obs_y: f64,
+    n: usize,
+    caliper_m: f32,
+    cfg: SeeTreeConfig,
+) -> Option<u32> {
+    let mut filter = SeeTreeFilter::with_config(
+        slots,
+        pose,
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        n,
+        1,
+        cfg,
+    )
+    .expect("filter");
+    filter
+        .update(&[LocalTrunkObs {
+            x_m: obs_x,
+            y_m: obs_y,
+            caliper_m,
+            confidence: 1.0,
+        }])
+        .matched_row_id
+}
+
+#[test]
+fn seetree_hashed_master_map_keeps_boundary_row_20() {
+    let cfg = SeeTreeConfig {
+        max_obs_dist_m: 0.75,
+        sigma_pos_m: 0.25,
+        grid_cell_m: 1.5,
+        ..SeeTreeConfig::default()
+    };
+    let y_slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 10,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 20,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 126.45,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 3,
+            row_id: 5,
+            slot_index: 0,
+            x_m: 200.0,
+            y_m: 200.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+    ];
+    let x_slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 10,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 20,
+            slot_index: 0,
+            x_m: 126.45,
+            y_m: 0.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 3,
+            row_id: 5,
+            slot_index: 0,
+            x_m: 200.0,
+            y_m: 200.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+    ];
+    for n in [1_usize, 8, 11] {
+        assert_eq!(
+            lock_matched_row_at(
+                &y_slots,
+                Pose2D {
+                    x_m: 0.0,
+                    y_m: 127.6,
+                    theta_rad: 0.0,
+                },
+                0.0,
+                -0.400005,
+                n,
+                0.10,
+                cfg,
+            ),
+            Some(20),
+            "Y orientation must lock row 20 for {n} particles"
+        );
+        assert_eq!(
+            lock_matched_row_at(
+                &x_slots,
+                Pose2D {
+                    x_m: 127.6,
+                    y_m: 0.0,
+                    theta_rad: 0.0,
+                },
+                -0.400005,
+                0.0,
+                n,
+                0.10,
+                cfg,
+            ),
+            Some(20),
+            "X orientation must lock row 20 for {n} particles"
+        );
+    }
+}
+
+fn tie_catalog(order_20_first: bool, hashed: bool) -> Vec<PlantingSlot> {
+    let a = PlantingSlot {
+        slot_id: 1,
+        row_id: 10,
+        slot_index: 0,
+        x_m: 0.0,
+        y_m: 1.375,
+        prior_caliper_m: 0.10,
+        flags: 0,
+    };
+    let b = PlantingSlot {
+        slot_id: 2,
+        row_id: 20,
+        slot_index: 0,
+        x_m: 0.0,
+        y_m: 1.625,
+        prior_caliper_m: 0.10,
+        flags: 0,
+    };
+    let mut slots = if order_20_first {
+        vec![b, a]
+    } else {
+        vec![a, b]
+    };
+    if hashed {
+        slots.push(PlantingSlot {
+            slot_id: 3,
+            row_id: 1,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        });
+        slots.push(PlantingSlot {
+            slot_id: 4,
+            row_id: 1,
+            slot_index: 1,
+            x_m: 300.0,
+            y_m: 300.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        });
+    }
+    slots
+}
+
+#[test]
+fn seetree_equidistant_hash_and_dense_ties_keep_row_20() {
+    let cfg = SeeTreeConfig {
+        max_obs_dist_m: 0.75,
+        sigma_pos_m: 0.25,
+        grid_cell_m: 1.5,
+        ..SeeTreeConfig::default()
+    };
+    for hashed in [false, true] {
+        for order_20_first in [false, true] {
+            let slots = tie_catalog(order_20_first, hashed);
+            for n in [1_usize, 8, 11] {
+                for caliper_m in [0.10_f32, f32::NAN] {
+                    assert_eq!(
+                        lock_matched_row_at(
+                            &slots,
+                            Pose2D {
+                                x_m: 0.0,
+                                y_m: 0.0,
+                                theta_rad: 0.0,
+                            },
+                            0.0,
+                            1.5,
+                            n,
+                            caliper_m,
+                            cfg,
+                        ),
+                        Some(20),
+                        "hashed={hashed} order20={order_20_first} n={n} cal={caliper_m}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn seetree_twenty_thousand_slot_large_radius_builds_quickly() {
+    let mut slots = Vec::with_capacity(20_000);
+    let mut slot_id = 1u64;
+    for iy in 0..100 {
+        for ix in 0..200 {
+            slots.push(PlantingSlot {
+                slot_id,
+                row_id: (iy as u32) + 1,
+                slot_index: ix as u32,
+                x_m: (ix as f64) * 0.05,
+                y_m: (iy as f64) * 0.05,
+                prior_caliper_m: 0.10,
+                flags: 0,
+            });
+            slot_id += 1;
+        }
+    }
+    let budget_ms = if cfg!(debug_assertions) { 50.0 } else { 2.0 };
+    for r in [52.0_f64, 122.0] {
+        let cfg = SeeTreeConfig {
+            max_obs_dist_m: r,
+            grid_cell_m: 0.4,
+            ..SeeTreeConfig::default()
+        };
+        let t0 = std::time::Instant::now();
+        let filter = SeeTreeFilter::with_config(
+            &slots,
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                theta_rad: 0.0,
+            },
+            PoseStd {
+                x_m: 0.0,
+                y_m: 0.0,
+                theta_rad: 0.0,
+            },
+            8,
+            1,
+            cfg,
+        )
+        .expect("filter");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        eprintln!("20,000-slot r={r} m build: {elapsed_ms:.3} ms");
+        assert!(
+            elapsed_ms < budget_ms,
+            "20,000-slot r={r} m build took {elapsed_ms:.3} ms, budget {budget_ms} ms"
+        );
+        let _ = filter.particle_count();
+    }
+}
+
+#[test]
+fn seetree_extreme_finite_radii_construct_without_panic() {
+    let slots = [
+        PlantingSlot {
+            slot_id: 1,
+            row_id: 10,
+            slot_index: 0,
+            x_m: 0.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+        PlantingSlot {
+            slot_id: 2,
+            row_id: 20,
+            slot_index: 0,
+            x_m: 1.0,
+            y_m: 0.0,
+            prior_caliper_m: 0.10,
+            flags: 0,
+        },
+    ];
+    for r in [1e19_f64, f64::MAX] {
+        let cfg = SeeTreeConfig {
+            max_obs_dist_m: r,
+            grid_cell_m: 1.5,
+            ..SeeTreeConfig::default()
+        };
+        SeeTreeFilter::with_config(
+            &slots,
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                theta_rad: 0.0,
+            },
+            PoseStd {
+                x_m: 0.0,
+                y_m: 0.0,
+                theta_rad: 0.0,
+            },
+            1,
+            1,
+            cfg,
+        )
+        .expect("extreme finite radius must construct");
+    }
+}
