@@ -1804,3 +1804,182 @@ fn seetree_hashed_extreme_radius_update_locks_row_20() {
         }
     }
 }
+
+fn m6_cfg() -> SeeTreeConfig {
+    SeeTreeConfig {
+        max_obs_dist_m: 1.0,
+        sigma_pos_m: 0.5,
+        ..m4_cfg(0.75)
+    }
+}
+
+fn m6_lock(slots: &[PlantingSlot], pose: Pose2D, obs_x: f64, obs_y: f64, n: usize) -> Option<u32> {
+    lock_matched_row_at(slots, pose, obs_x, obs_y, n, 0.10, m6_cfg())
+}
+
+#[test]
+fn seetree_dense_replication_box_keeps_boundary_row_20() {
+    let y_slots = [m4_slot(1, 1, 10.0, 0.0), m4_slot(2, 20, 0.0, 1.0)];
+    let x_slots = [m4_slot(1, 1, 0.0, 10.0), m4_slot(2, 20, 1.0, 0.0)];
+    let obs = 1.0 - 2f64.powi(-24);
+    for n in [1_usize, 8, 11] {
+        assert_eq!(
+            m6_lock(
+                &y_slots,
+                Pose2D {
+                    x_m: 0.0,
+                    y_m: -1.0,
+                    theta_rad: 0.0,
+                },
+                0.0,
+                obs,
+                n,
+            ),
+            Some(20),
+            "Y orientation must lock row 20 for {n} particles"
+        );
+        assert_eq!(
+            m6_lock(
+                &x_slots,
+                Pose2D {
+                    x_m: -1.0,
+                    y_m: 0.0,
+                    theta_rad: 0.0,
+                },
+                obs,
+                0.0,
+                n,
+            ),
+            Some(20),
+            "X orientation must lock row 20 for {n} particles"
+        );
+    }
+}
+
+fn m7_slots() -> [PlantingSlot; 2] {
+    [m4_slot(1, 10, 0.0, 0.0), m4_slot(2, 20, 1500.0, 1500.0)]
+}
+
+fn m7_cfg() -> SeeTreeConfig {
+    SeeTreeConfig {
+        max_obs_dist_m: 1e-6,
+        grid_cell_m: 1e-6,
+        ..SeeTreeConfig::default()
+    }
+}
+
+fn m7_zero_obs() -> [LocalTrunkObs; 8] {
+    [LocalTrunkObs {
+        x_m: 0.0,
+        y_m: 0.0,
+        caliper_m: 0.10,
+        confidence: 1.0,
+    }; 8]
+}
+
+#[test]
+fn seetree_hashed_tiny_cell_lookup_stays_bounded() {
+    let slots = m7_slots();
+    let pose = Pose2D {
+        x_m: 1500.0,
+        y_m: 1500.0,
+        theta_rad: 0.0,
+    };
+    let obs = m7_zero_obs();
+    let mut filter = SeeTreeFilter::with_config(
+        &slots,
+        pose,
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        512,
+        1,
+        m7_cfg(),
+    )
+    .expect("filter");
+    assert_eq!(
+        filter.update(&obs).matched_row_id,
+        Some(20),
+        "tiny-cell hash lookup must lock row 20"
+    );
+
+    let mut samples_ms = [0.0_f64; 5];
+    for sample in &mut samples_ms {
+        let t0 = std::time::Instant::now();
+        let row = filter.update(&obs).matched_row_id;
+        *sample = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(row, Some(20), "tiny-cell hash lookup must keep row 20");
+    }
+    samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let median_ms = samples_ms[2];
+    eprintln!("M7 512x8 tiny-cell update median: {median_ms:.3} ms");
+    assert!(
+        median_ms < 50.0,
+        "M7 tiny-cell update median {median_ms:.3} ms, budget 50 ms"
+    );
+}
+
+#[test]
+fn seetree_hashed_overflowing_radius_sq_keeps_far_slot() {
+    let slots = [m4_slot(1, 20, 6.0e19, 0.0)];
+    let cfg = SeeTreeConfig {
+        max_obs_dist_m: 2.0e19,
+        grid_cell_m: 1.5,
+        ..SeeTreeConfig::default()
+    };
+    let zero_std = PoseStd {
+        x_m: 0.0,
+        y_m: 0.0,
+        theta_rad: 0.0,
+    };
+    let obs = [LocalTrunkObs {
+        x_m: 0.0,
+        y_m: 0.0,
+        caliper_m: 0.10,
+        confidence: 1.0,
+    }];
+
+    // Query at the slot: d2 is finite while r^2 overflows, so a missed bucket
+    // would drop the only catalog entry.
+    let mut at_slot = SeeTreeFilter::with_config(
+        &slots,
+        Pose2D {
+            x_m: 6.0e19,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        zero_std,
+        1,
+        1,
+        cfg,
+    )
+    .expect("filter");
+    assert_eq!(
+        at_slot.update(&obs).matched_row_id,
+        Some(20),
+        "overflowing r^2 must still find the colocated slot at 6e19"
+    );
+
+    // Query 0 vs slot 6e19: both d2 and r^2 overflow, so the scan must visit
+    // the slot without panicking. Infinite d2 cannot beat the NLL floor.
+    let mut at_origin = SeeTreeFilter::with_config(
+        &slots,
+        Pose2D {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        zero_std,
+        1,
+        1,
+        cfg,
+    )
+    .expect("filter");
+    let origin_row = at_origin.update(&obs).matched_row_id;
+    assert!(
+        origin_row.is_none() || origin_row == Some(20),
+        "overflowing r^2 query at 0 must not invent a foreign row, got {origin_row:?}"
+    );
+}

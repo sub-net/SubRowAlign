@@ -141,15 +141,39 @@ fn hash_cell_index_f32(v: f32) -> i32 {
     i.saturating_sub(i32::from(v < (i as f32)))
 }
 
-/// Maps a non-finite lookup bound onto the finite `f32` range.
-#[inline(always)]
-fn clamp_hash_bound_f32(v: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else if v.is_nan() || !v.is_sign_negative() {
-        f32::MAX
+/// Expands `[w - r, w + r]` by at most 2 ULPs while the 1-D match predicate still holds.
+#[inline]
+fn tightened_axis_bounds(w: f32, r: f32, max_d2: f32) -> (f32, f32) {
+    let mut lo = w - r;
+    let mut hi = w + r;
+    for _ in 0..2 {
+        let prev = lo.next_down();
+        if prev.is_finite() && (w - prev) * (w - prev) <= max_d2 {
+            lo = prev;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..2 {
+        let next = hi.next_up();
+        if next.is_finite() && (next - w) * (next - w) <= max_d2 {
+            hi = next;
+        } else {
+            break;
+        }
+    }
+    let lo = if lo.is_finite() { lo } else { f32::MIN };
+    let hi = if hi.is_finite() { hi } else { f32::MAX };
+    (lo, hi)
+}
+
+/// Inclusive cell-span length, or `0` when the bounds are inverted.
+#[inline]
+fn hash_cell_span(min_c: i32, max_c: i32) -> u64 {
+    if max_c < min_c {
+        0
     } else {
-        f32::MIN
+        (max_c as i64 - min_c as i64 + 1) as u64
     }
 }
 
@@ -288,6 +312,14 @@ impl SpatialGrid {
         let r = cfg.max_obs_dist_m;
         let r_f32 = r as f32;
         let r2_pad = r_f32 * r_f32 * 1.0005 + 1e-6;
+        let r_box = {
+            let expanded = libm::sqrtf(r2_pad).next_up();
+            if expanded.is_finite() {
+                expanded
+            } else {
+                r_f32
+            }
+        };
 
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -412,10 +444,10 @@ impl SpatialGrid {
             let mut counts = vec![0u32; cell_count];
             let mut running = 0u64;
             'count_slots: for gs in &local_slots {
-                let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
-                let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
-                let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
-                let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
+                let cx0 = hash_cell_index_f32((gs.x_rel - r_box) * inv_cell_f32).max(0);
+                let cx1 = hash_cell_index_f32((gs.x_rel + r_box) * inv_cell_f32).min(nx_i - 1);
+                let cy0 = hash_cell_index_f32((gs.y_rel - r_box) * inv_cell_f32).max(0);
+                let cy1 = hash_cell_index_f32((gs.y_rel + r_box) * inv_cell_f32).min(ny_i - 1);
                 for cy in cy0..=cy1 {
                     let y_lo = (cy as f32) * cell_f32;
                     let y_hi = y_lo + cell_f32;
@@ -465,10 +497,10 @@ impl SpatialGrid {
                 let mut cursor = offsets[..cell_count].to_vec();
                 let mut slots = vec![GridSlot::default(); running as usize];
                 for gs in &local_slots {
-                    let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
-                    let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
-                    let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
-                    let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
+                    let cx0 = hash_cell_index_f32((gs.x_rel - r_box) * inv_cell_f32).max(0);
+                    let cx1 = hash_cell_index_f32((gs.x_rel + r_box) * inv_cell_f32).min(nx_i - 1);
+                    let cy0 = hash_cell_index_f32((gs.y_rel - r_box) * inv_cell_f32).max(0);
+                    let cy1 = hash_cell_index_f32((gs.y_rel + r_box) * inv_cell_f32).min(ny_i - 1);
                     for cy in cy0..=cy1 {
                         let y_lo = (cy as f32) * cell_f32;
                         let y_hi = y_lo + cell_f32;
@@ -616,28 +648,21 @@ impl SpatialGrid {
         mp: &MatchParams,
     ) -> (f32, u32, f32) {
         let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
-        let (min_cx, max_cx, min_cy, max_cy) = if self.inv_cell_m == 0.0 {
-            (0, 0, 0, 0)
-        } else if !mp.max_dist_m.is_finite() {
-            (-1, 1, -1, 1)
-        } else {
-            let r_up = mp.max_dist_m.next_up();
-            let r_hi = if r_up.is_finite() {
-                r_up
-            } else {
-                mp.max_dist_m
-            };
-            let lo_x = clamp_hash_bound_f32((wx - r_hi).next_down());
-            let hi_x = clamp_hash_bound_f32((wx + r_hi).next_up());
-            let lo_y = clamp_hash_bound_f32((wy - r_hi).next_down());
-            let hi_y = clamp_hash_bound_f32((wy + r_hi).next_up());
-            (
-                hash_cell_index_f32(lo_x * self.inv_cell_m),
-                hash_cell_index_f32(hi_x * self.inv_cell_m),
-                hash_cell_index_f32(lo_y * self.inv_cell_m),
-                hash_cell_index_f32(hi_y * self.inv_cell_m),
-            )
-        };
+        if !mp.max_dist_sq.is_finite() || self.inv_cell_m == 0.0 {
+            return self.scan_slots_linear_f32(wx, wy, obs_caliper, has_obs_caliper, mp, best);
+        }
+
+        let (lo_x, hi_x) = tightened_axis_bounds(wx, mp.max_dist_m, mp.max_dist_sq);
+        let (lo_y, hi_y) = tightened_axis_bounds(wy, mp.max_dist_m, mp.max_dist_sq);
+        let min_cx = hash_cell_index_f32(lo_x * self.inv_cell_m);
+        let max_cx = hash_cell_index_f32(hi_x * self.inv_cell_m);
+        let min_cy = hash_cell_index_f32(lo_y * self.inv_cell_m);
+        let max_cy = hash_cell_index_f32(hi_y * self.inv_cell_m);
+        let visit_cells =
+            hash_cell_span(min_cx, max_cx).saturating_mul(hash_cell_span(min_cy, max_cy));
+        if visit_cells > 64 && visit_cells >= self.slots.len() as u64 {
+            return self.scan_slots_linear_f32(wx, wy, obs_caliper, has_obs_caliper, mp, best);
+        }
 
         for cy in min_cy..=max_cy {
             for cx in min_cx..=max_cx {
@@ -660,6 +685,24 @@ impl SpatialGrid {
                     pos = (pos + 1) & mask;
                 }
             }
+        }
+        best
+    }
+
+    #[inline(always)]
+    fn scan_slots_linear_f32(
+        &self,
+        wx: f32,
+        wy: f32,
+        obs_caliper: f32,
+        has_obs_caliper: bool,
+        mp: &MatchParams,
+        mut best: (f32, u32, f32),
+    ) -> (f32, u32, f32) {
+        if has_obs_caliper {
+            eval_cell_caliper_scalar(&self.slots, wx, wy, obs_caliper, mp, &mut best);
+        } else {
+            eval_cell_pos_only_scalar(&self.slots, wx, wy, mp, &mut best);
         }
         best
     }
