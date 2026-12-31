@@ -7,9 +7,7 @@ use alloc::vec::Vec;
 use crate::frame::RowFrame;
 use crate::graph::{AlignedDetection, NeighborhoodGraph};
 use crate::math::{abs_f32, fast_sqrt_f32};
-use crate::types::{
-    AlignConfig, Assignment, MatchStatus, FLAG_EXPECTED_EMPTY, FLAG_KNOWN_REPLANT,
-};
+use crate::types::{AlignConfig, Assignment, MatchStatus, FLAG_EXPECTED_EMPTY, FLAG_KNOWN_REPLANT};
 
 /// Output of Stage 3 sequence alignment.
 #[derive(Clone, Debug)]
@@ -66,6 +64,23 @@ impl DtwScratch {
             chosen_edges: Vec::with_capacity(chosen_cap),
             cross_best: Vec::with_capacity(chosen_cap),
         }
+    }
+
+    /// Heap bytes retained by this scratch object's reusable buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.edges.capacity() * core::mem::size_of::<MatchEdge>()
+            + self.det_offsets.capacity() * core::mem::size_of::<u32>()
+            + self.f_gain.capacity() * core::mem::size_of::<f64>()
+            + self.prev_edge.capacity() * core::mem::size_of::<u32>()
+            + self.b_gain.capacity() * core::mem::size_of::<f64>()
+            + self.slot_best_v.capacity() * core::mem::size_of::<f64>()
+            + self.slot_best_e.capacity() * core::mem::size_of::<u32>()
+            + self.pref_v.capacity() * core::mem::size_of::<f64>()
+            + self.pref_e.capacity() * core::mem::size_of::<u32>()
+            + self.slot_top2.capacity() * core::mem::size_of::<(f64, u32, f64)>()
+            + self.chosen_edges.capacity() * core::mem::size_of::<u32>()
+            + self.cross_best.capacity() * core::mem::size_of::<f64>()
     }
 }
 
@@ -151,7 +166,11 @@ pub(crate) fn align_sequence_with_scratch(
     let spur = cfg.spurious_det_cost;
     let inv_cal_sigma = if cfg.caliper_sigma_m > 0.0 {
         let inv = (1.0 / cfg.caliper_sigma_m) as f32;
-        if inv.is_finite() { inv } else { f32::MAX }
+        if inv.is_finite() {
+            inv
+        } else {
+            f32::MAX
+        }
     } else {
         0.0
     };
@@ -160,7 +179,11 @@ pub(crate) fn align_sequence_with_scratch(
     let g_tol2 = g_tol_f32 * g_tol_f32;
     let g_inv_tol = if g_tol_f32 > 0.0 {
         let inv = 1.0_f32 / g_tol_f32;
-        if inv.is_finite() { inv } else { 0.0_f32 }
+        if inv.is_finite() {
+            inv
+        } else {
+            0.0_f32
+        }
     } else {
         0.0_f32
     };
@@ -931,7 +954,8 @@ mod unit_tests {
         };
         let graph2 = NeighborhoodGraph::build(&cross_dets, &cfg2);
         let mut sc2 = DtwScratch::with_capacity(3, 3);
-        let out2 = align_sequence_with_scratch(&cross_frame, &cross_dets, &graph2, &cfg2, 1.0, &mut sc2);
+        let out2 =
+            align_sequence_with_scratch(&cross_frame, &cross_dets, &graph2, &cfg2, 1.0, &mut sc2);
         assert_eq!(out2.assignments.len(), 3);
         let opt2 = brute_force_best_gain_without(&sc2.edges, None);
         // For chosen edge (1, 1) at k=1, crossing edge (0,2)/(2,0) has gain 1.4775, strictly

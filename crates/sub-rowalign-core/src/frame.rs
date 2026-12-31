@@ -222,7 +222,12 @@ impl RowFrame {
         let chord_d2 = chord_dx * chord_dx + chord_dy * chord_dy;
         let (tx0, ty0, chord_len, has_chord) = if chord_d2 > 1e-18 {
             let inv_cl = fast_inv_sqrt_f64(chord_d2);
-            (chord_dx * inv_cl, chord_dy * inv_cl, chord_d2 * inv_cl, true)
+            (
+                chord_dx * inv_cl,
+                chord_dy * inv_cl,
+                chord_d2 * inv_cl,
+                true,
+            )
         } else {
             (self.segments[0].tx, self.segments[0].ty, 0.0, false)
         };
@@ -248,9 +253,8 @@ impl RowFrame {
             self.slot_chord_u.push(u);
         }
 
-        let mut is_straight = has_chord
-            && max_dev <= 1e-6
-            && abs_f64(cum_s - chord_len) <= 1e-6 * cum_s.max(1.0);
+        let mut is_straight =
+            has_chord && max_dev <= 1e-6 && abs_f64(cum_s - chord_len) <= 1e-6 * cum_s.max(1.0);
 
         if chord_monotonic || is_straight {
             for seg in &self.segments {
@@ -305,10 +309,10 @@ impl RowFrame {
             } else {
                 let (left, hi_val, _) = seg_lens.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
                 let hi = *hi_val;
-                let lo = left
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, |acc, v| if v > acc { v } else { acc });
+                let lo =
+                    left.iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, |acc, v| if v > acc { v } else { acc });
                 0.5 * (lo + hi)
             }
         } else {
@@ -701,5 +705,19 @@ impl RowFrame {
     #[inline]
     pub(crate) fn chord_basis(&self) -> (f64, f64, f64, f64) {
         (self.ax0, self.ay0, self.tx0, self.ty0)
+    }
+
+    /// Heap bytes retained by this frame's reusable buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.slots.capacity() * core::mem::size_of::<PlantingSlot>()
+            + self.slot_s.capacity() * core::mem::size_of::<f64>()
+            + self.slot_s_f32.capacity() * core::mem::size_of::<f32>()
+            + self.slot_chord_u.capacity() * core::mem::size_of::<f64>()
+            + self.slot_caliper.capacity() * core::mem::size_of::<f32>()
+            + self.slot_flags.capacity() * core::mem::size_of::<u8>()
+            + self.slot_tx.capacity() * core::mem::size_of::<f64>()
+            + self.slot_ty.capacity() * core::mem::size_of::<f64>()
+            + self.segments.capacity() * core::mem::size_of::<RowSegment>()
     }
 }

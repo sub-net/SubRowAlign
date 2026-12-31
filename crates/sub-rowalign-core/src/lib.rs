@@ -105,6 +105,55 @@ impl RowAlignWorkspace {
             dtw_scratch: dtw::DtwScratch::with_capacity(slots_cap, detections_cap),
         }
     }
+
+    /// Heap bytes retained by this workspace's reusable buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.frame.retained_bytes()
+            + self.seg_lens.capacity() * core::mem::size_of::<f64>()
+            + self.id_scratch.capacity() * core::mem::size_of::<u64>()
+            + self.raw_coords.capacity() * core::mem::size_of::<RowCoord>()
+            + self.aligned_dets.capacity() * core::mem::size_of::<graph::AlignedDetection>()
+            + self.out_of_corridor_ids.capacity() * core::mem::size_of::<u64>()
+            + self.ransac_scratch.retained_bytes()
+            + self.graph.retained_bytes()
+            + self.dtw_scratch.retained_bytes()
+    }
+}
+
+/// Drop a thread-local align workspace after an oversized call so one large row cannot pin
+/// multi-megabyte scratch on that thread.
+#[cfg(feature = "std")]
+const TLS_MAX_RETAINED_SLOTS: usize = 4096;
+#[cfg(feature = "std")]
+const TLS_MAX_RETAINED_DETECTIONS: usize = 1024;
+#[cfg(feature = "std")]
+const TLS_MAX_RETAINED_BYTES: usize = 256 * 1024;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static ALIGN_WS: std::cell::RefCell<RowAlignWorkspace> =
+        std::cell::RefCell::new(RowAlignWorkspace::new());
+}
+
+#[cfg(feature = "std")]
+fn align_row_with_fresh_scratch(
+    slots: &[PlantingSlot],
+    detections: &[TrunkDetection],
+    cfg: &AlignConfig,
+) -> Result<RowAlignResult, AlignError> {
+    let mut ws = RowAlignWorkspace::new();
+    align_row_with_scratch(slots, detections, cfg, &mut ws)
+}
+
+#[cfg(feature = "std")]
+fn maybe_reset_tls_workspace(ws: &mut RowAlignWorkspace, slots_len: usize, dets_len: usize) {
+    if slots_len > TLS_MAX_RETAINED_SLOTS
+        || dets_len > TLS_MAX_RETAINED_DETECTIONS
+        || ws.retained_bytes() > TLS_MAX_RETAINED_BYTES
+    {
+        *ws = RowAlignWorkspace::new();
+    }
 }
 
 /// Minimum positive physical tolerance (metres) accepted in config validation so `f64 -> f32`
@@ -216,9 +265,9 @@ fn apply_stage1_transform(
                 }
                 let u_q = a_ux * det.x_m + a_uy * det.y_m + b_u;
                 let (ax, ay) = stage1.se2.apply(det.x_m, det.y_m);
-                let proj = ws
-                    .frame
-                    .project_chord_hinted_with_uv(ax, ay, u_q, n_approx, &mut proj_hint);
+                let proj =
+                    ws.frame
+                        .project_chord_hinted_with_uv(ax, ay, u_q, n_approx, &mut proj_hint);
                 if frame::abs_f64(proj.cross_track_m) <= cfg.max_cross_track_m {
                     ws.aligned_dets.push(graph::AlignedDetection {
                         det: *det,
@@ -292,14 +341,16 @@ pub fn align_row(
 ) -> Result<RowAlignResult, AlignError> {
     #[cfg(feature = "std")]
     {
-        std::thread_local! {
-            static ALIGN_WS: std::cell::RefCell<RowAlignWorkspace> =
-                std::cell::RefCell::new(RowAlignWorkspace::new());
-        }
-        ALIGN_WS.with(|cell| {
-            let mut ws = cell.borrow_mut();
-            align_row_with_scratch(slots, detections, cfg, &mut ws)
-        })
+        ALIGN_WS
+            .try_with(|cell| match cell.try_borrow_mut() {
+                Ok(mut ws) => {
+                    let result = align_row_with_scratch(slots, detections, cfg, &mut ws);
+                    maybe_reset_tls_workspace(&mut ws, slots.len(), detections.len());
+                    result
+                }
+                Err(_) => align_row_with_fresh_scratch(slots, detections, cfg),
+            })
+            .unwrap_or_else(|_| align_row_with_fresh_scratch(slots, detections, cfg))
     }
     #[cfg(not(feature = "std"))]
     {
@@ -528,4 +579,107 @@ pub fn align_rows_parallel(
         out.extend(batch_res?);
     }
     Ok(out)
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tls_align_tests {
+    use super::*;
+
+    fn straight_row(n: usize) -> (Vec<PlantingSlot>, Vec<TrunkDetection>) {
+        let mut slots = Vec::with_capacity(n);
+        let mut dets = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = (i as f64) * 0.9;
+            slots.push(PlantingSlot {
+                slot_id: (i as u64) + 1,
+                row_id: 1,
+                slot_index: i as u32,
+                x_m: x,
+                y_m: 0.0,
+                prior_caliper_m: 0.08,
+                flags: 0,
+            });
+            dets.push(TrunkDetection {
+                detection_id: (i as u64) + 1,
+                x_m: x,
+                y_m: 0.02,
+                caliper_m: 0.08,
+                confidence: 1.0,
+            });
+        }
+        (slots, dets)
+    }
+
+    fn tls_retained_bytes() -> usize {
+        ALIGN_WS.with(|cell| cell.borrow().retained_bytes())
+    }
+
+    #[test]
+    fn align_row_from_thread_local_destructor_does_not_panic() {
+        std::thread_local! {
+            static CALL_ON_DROP: CallAlignOnDrop = const { CallAlignOnDrop };
+        }
+        struct CallAlignOnDrop;
+        impl Drop for CallAlignOnDrop {
+            fn drop(&mut self) {
+                let (slots, dets) = straight_row(8);
+                let _ = align_row(&slots, &dets, &AlignConfig::default());
+            }
+        }
+
+        std::thread::spawn(|| {
+            // Init the drop hook first so ALIGN_WS is destroyed before this destructor runs.
+            CALL_ON_DROP.with(|_| {});
+            let (slots, dets) = straight_row(8);
+            align_row(&slots, &dets, &AlignConfig::default()).expect("warm align_row");
+        })
+        .join()
+        .expect("destructor thread");
+    }
+
+    #[test]
+    fn align_row_reentrant_borrow_falls_back_without_panic() {
+        let (slots, dets) = straight_row(8);
+        ALIGN_WS.with(|cell| {
+            let _guard = cell.borrow_mut();
+            align_row(&slots, &dets, &AlignConfig::default()).expect("reentrant align_row");
+        });
+    }
+
+    #[test]
+    fn oversized_align_row_drops_tls_workspace_retention() {
+        let (small_slots, small_dets) = straight_row(16);
+        align_row(&small_slots, &small_dets, &AlignConfig::default()).expect("small align");
+        let retained_after_small = tls_retained_bytes();
+        assert!(
+            retained_after_small > 0,
+            "small calls should keep a warm TLS workspace"
+        );
+
+        let (big_slots, big_dets) = straight_row(TLS_MAX_RETAINED_SLOTS + 1);
+        align_row(&big_slots, &big_dets, &AlignConfig::default()).expect("oversized align");
+        assert_eq!(
+            tls_retained_bytes(),
+            0,
+            "oversized align_row must drop the TLS workspace"
+        );
+
+        let (wide_slots, mut wide_dets) = straight_row(32);
+        while wide_dets.len() <= TLS_MAX_RETAINED_DETECTIONS {
+            let i = wide_dets.len();
+            wide_dets.push(TrunkDetection {
+                detection_id: 10_000 + i as u64,
+                x_m: (i as f64) * 0.9,
+                y_m: 0.02,
+                caliper_m: 0.08,
+                confidence: 1.0,
+            });
+        }
+        align_row(&wide_slots, &wide_dets, &AlignConfig::default()).expect("many detections");
+        assert_eq!(
+            tls_retained_bytes(),
+            0,
+            "a call with more than 1024 detections must drop the TLS workspace"
+        );
+    }
 }

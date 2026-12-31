@@ -13,7 +13,10 @@ struct TestRng {
 
 impl TestRng {
     fn new(seed: u64) -> Self {
-        Self { state: seed, spare: None }
+        Self {
+            state: seed,
+            spare: None,
+        }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -192,14 +195,9 @@ fn seetree_100_trials_convergence_within_6m() {
             theta_rad: 0.12,
         };
 
-        let mut filter = SeeTreeFilter::new(
-            &slots,
-            init_pose,
-            init_std,
-            512,
-            0x517E_0000 + trial as u64,
-        )
-        .expect("valid filter");
+        let mut filter =
+            SeeTreeFilter::new(&slots, init_pose, init_std, 512, 0x517E_0000 + trial as u64)
+                .expect("valid filter");
 
         // Travel 6.0 m in 20 steps of 0.30 m.
         let step_ds = 0.30;
@@ -257,7 +255,13 @@ fn seetree_headland_uturn_row_retention() {
     let row_spacing_m = 3.2;
     let num_rows = 12u32;
     let trees_per_row = 20u32;
-    let slots = build_synthetic_orchard(num_rows, trees_per_row, tree_spacing_m, row_spacing_m, 0xBEEF_1234);
+    let slots = build_synthetic_orchard(
+        num_rows,
+        trees_per_row,
+        tree_spacing_m,
+        row_spacing_m,
+        0xBEEF_1234,
+    );
 
     let trials = 10usize;
     let uturns_per_trial = 10usize;
@@ -407,7 +411,10 @@ fn seetree_headland_uturn_row_retention() {
     }
 
     let rate = (retained_turns as f64) / (total_turns as f64);
-    eprintln!("SeeTree headland U-turn row retention: {retained_turns}/{total_turns} ({:.1}%)", rate * 100.0);
+    eprintln!(
+        "SeeTree headland U-turn row retention: {retained_turns}/{total_turns} ({:.1}%)",
+        rate * 100.0
+    );
     assert!(
         retained_turns >= (total_turns * 98) / 100,
         "Headland U-turn row retention {retained_turns}/{total_turns} ({:.1}%) is below 98% gate",
@@ -514,13 +521,14 @@ fn seetree_outlier_trellis_post_resilience() {
             &mut rng,
         );
         est = filter.update(&obs);
-        assert!(est.pose.x_m.is_finite() && est.pose.y_m.is_finite() && est.pose.theta_rad.is_finite());
+        assert!(
+            est.pose.x_m.is_finite() && est.pose.y_m.is_finite() && est.pose.theta_rad.is_finite()
+        );
         assert!(est.n_eff.is_finite() && est.n_eff >= 1.0);
     }
 
-    let pos_err = ((est.pose.x_m - true_pose.x_m).powi(2)
-        + (est.pose.y_m - true_pose.y_m).powi(2))
-    .sqrt();
+    let pos_err =
+        ((est.pose.x_m - true_pose.x_m).powi(2) + (est.pose.y_m - true_pose.y_m).powi(2)).sqrt();
     assert!(
         pos_err < 0.20,
         "Filter degraded under spurious posts: pos_err = {pos_err:.3} m"
@@ -576,7 +584,11 @@ fn seetree_validation_and_orientation_sign() {
     assert_eq!(
         SeeTreeFilter::new(
             &valid_slots,
-            Pose2D { x_m: f64::NAN, y_m: 0.0, theta_rad: 0.0 },
+            Pose2D {
+                x_m: f64::NAN,
+                y_m: 0.0,
+                theta_rad: 0.0
+            },
             std,
             64,
             1
@@ -588,7 +600,11 @@ fn seetree_validation_and_orientation_sign() {
         SeeTreeFilter::new(
             &valid_slots,
             pose,
-            PoseStd { x_m: f64::INFINITY, y_m: 0.1, theta_rad: 0.1 },
+            PoseStd {
+                x_m: f64::INFINITY,
+                y_m: 0.1,
+                theta_rad: 0.1
+            },
             64,
             1
         )
@@ -599,7 +615,11 @@ fn seetree_validation_and_orientation_sign() {
         SeeTreeFilter::new(
             &valid_slots,
             pose,
-            PoseStd { x_m: -0.1, y_m: 0.1, theta_rad: 0.1 },
+            PoseStd {
+                x_m: -0.1,
+                y_m: 0.1,
+                theta_rad: 0.1
+            },
             64,
             1
         )
@@ -863,8 +883,16 @@ fn seetree_six_distinct_rows_visible_simultaneously_no_drop() {
     // Test both DilatedDense grid (SIMD/scalar) AND Hashed grid fallback!
     let mut filter_dense = SeeTreeFilter::new(
         &slots,
-        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
-        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        Pose2D {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
         32,
         0x6666,
     )
@@ -889,8 +917,16 @@ fn seetree_six_distinct_rows_visible_simultaneously_no_drop() {
     });
     let mut filter_hashed = SeeTreeFilter::new(
         &hashed_slots,
-        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
-        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        Pose2D {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
         32,
         0x6667,
     )
@@ -952,8 +988,16 @@ fn seetree_row_id_u32_max_does_not_collide_with_no_row() {
 
     let mut filter = SeeTreeFilter::new(
         &slots,
-        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
-        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        Pose2D {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
         32,
         0xFFFF,
     )
@@ -996,8 +1040,16 @@ fn seetree_zero_confidence_skipped_and_never_outweighs_low_positive_confidence()
     // 1. Sole confidence = 0.0 observation must be ignored completely (no row lock).
     let mut f_zero = SeeTreeFilter::new(
         &slots,
-        Pose2D { x_m: -2.0, y_m: 0.0, theta_rad: 0.0 },
-        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        Pose2D {
+            x_m: -2.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
         16,
         0x1010,
     )
@@ -1008,13 +1060,24 @@ fn seetree_zero_confidence_skipped_and_never_outweighs_low_positive_confidence()
         caliper_m: 0.05,
         confidence: 0.0,
     }]);
-    assert_eq!(est_zero.matched_row_id, None, "confidence=0.0 must be skipped");
+    assert_eq!(
+        est_zero.matched_row_id, None,
+        "confidence=0.0 must be skipped"
+    );
 
     // 2. confidence = 0.0 must NEVER outweigh confidence = 0.001.
     let mut f_cmp = SeeTreeFilter::new(
         &slots,
-        Pose2D { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
-        PoseStd { x_m: 1.0, y_m: 0.0, theta_rad: 0.0 },
+        Pose2D {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 1.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
         256,
         0x2020,
     )
@@ -1047,8 +1110,16 @@ fn seetree_zero_confidence_skipped_and_never_outweighs_low_positive_confidence()
     // 3. NaN confidence (= unavailable) still uses default weight 1.0.
     let mut f_nan = SeeTreeFilter::new(
         &slots,
-        Pose2D { x_m: -2.0, y_m: 0.0, theta_rad: 0.0 },
-        PoseStd { x_m: 0.0, y_m: 0.0, theta_rad: 0.0 },
+        Pose2D {
+            x_m: -2.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
         16,
         0x3030,
     )
@@ -1078,4 +1149,79 @@ fn seetree_zero_confidence_skipped_and_never_outweighs_low_positive_confidence()
         .unwrap_err(),
         AlignError::InvalidConfig
     );
+}
+
+fn boundary_slot(id: u64, row: u32, y_m: f64) -> PlantingSlot {
+    PlantingSlot {
+        slot_id: id,
+        row_id: row,
+        slot_index: 0,
+        x_m: 0.0,
+        y_m,
+        prior_caliper_m: 0.10,
+        flags: 0,
+    }
+}
+
+fn lock_matched_row(slots: &[PlantingSlot], obs_y: f64, n: usize, caliper_m: f32) -> Option<u32> {
+    let cfg = SeeTreeConfig {
+        max_obs_dist_m: 0.75,
+        sigma_pos_m: 0.25,
+        grid_cell_m: 1.5,
+        ..SeeTreeConfig::default()
+    };
+    let mut filter = SeeTreeFilter::with_config(
+        slots,
+        Pose2D {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        PoseStd {
+            x_m: 0.0,
+            y_m: 0.0,
+            theta_rad: 0.0,
+        },
+        n,
+        1,
+        cfg,
+    )
+    .expect("filter");
+    filter
+        .update(&[LocalTrunkObs {
+            x_m: 0.0,
+            y_m: obs_y,
+            caliper_m,
+            confidence: 1.0,
+        }])
+        .matched_row_id
+}
+
+#[test]
+fn seetree_f32_boundary_observation_locks_row_20() {
+    let slots = [boundary_slot(1, 10, 0.0), boundary_slot(2, 20, 0.49999999)];
+    for n in [1_usize, 8, 11] {
+        assert_eq!(
+            lock_matched_row(&slots, 1.24999998, n, 0.10),
+            Some(20),
+            "boundary obs must lock row 20 for {n} particles"
+        );
+    }
+}
+
+#[test]
+fn seetree_equidistant_trunks_keep_master_row_20() {
+    let slots = [boundary_slot(1, 10, 0.0), boundary_slot(2, 20, 0.25)];
+    for n in [1_usize, 8, 11] {
+        assert_eq!(
+            lock_matched_row(&slots, 0.125, n, 0.10),
+            Some(20),
+            "equidistant caliper match must keep master row 20 for {n} particles"
+        );
+        assert_eq!(
+            lock_matched_row(&slots, 0.125, n, f32::NAN),
+            Some(20),
+            "equidistant pos-only match must keep master row 20 for {n} particles"
+        );
+    }
 }

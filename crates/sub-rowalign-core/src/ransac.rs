@@ -127,6 +127,20 @@ impl RansacScratch {
             next_pairs: Vec::new(),
         }
     }
+
+    /// Heap bytes retained by this scratch object's reusable buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let det = core::mem::size_of::<DetItem>();
+        let pair = core::mem::size_of::<(usize, usize, f64)>();
+        self.items.capacity() * det
+            + self.cand_1d.capacity() * det
+            + self.cand_se2.capacity() * det
+            + self.rot_cand.capacity() * det
+            + self.residuals.capacity() * core::mem::size_of::<f64>()
+            + self.pairs.capacity() * pair
+            + self.next_pairs.capacity() * pair
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -326,9 +340,8 @@ pub(crate) fn estimate_row_transform_with_scratch(
 
     // Skip Part A (1D Hough + LS) when SE(2) is enabled and < 60% of detections sit inside the
     // raw un-rotated corridor (strongly skewed rows), saving a full 1D Hough + scoring pass.
-    let skip_part_a = cfg.enable_se2_ransac
-        && sc.items.len() >= 4
-        && cand_1d_count * 10 < sc.items.len() * 6;
+    let skip_part_a =
+        cfg.enable_se2_ransac && sc.items.len() >= 4 && cand_1d_count * 10 < sc.items.len() * 6;
 
     let (mut shift_1d, mut score_1d) = if skip_part_a {
         (0.0, Score::zero())
@@ -453,12 +466,7 @@ pub(crate) fn estimate_row_transform_with_scratch(
 }
 
 /// Computes `|dn/ds|` OLS slope across 1D inliers to detect zero-skew straight rows in O(M).
-fn estimate_inlier_cross_slope(
-    frame: &RowFrame,
-    cand: &[DetItem],
-    delta_s: f64,
-    tol: f64,
-) -> f64 {
+fn estimate_inlier_cross_slope(frame: &RowFrame, cand: &[DetItem], delta_s: f64, tol: f64) -> f64 {
     let slot_flags = frame.slot_flags();
     let slot_s = frame.slot_s();
     let n = slot_s.len();
@@ -618,7 +626,12 @@ fn hough_top_1d_shifts<const K: usize>(
             0.0
         };
         if cur_w > 0.0 && cur_w >= prev_w && cur_w >= next_w {
-            let pair_ds = hist_ds[b] + if b + 1 < num_bins { hist_ds[b + 1] } else { 0.0 };
+            let pair_ds = hist_ds[b]
+                + if b + 1 < num_bins {
+                    hist_ds[b + 1]
+                } else {
+                    0.0
+                };
             let centroid_ds = ((pair_ds / cur_w) as f64).clamp(-max_shift, max_shift);
             insert_top_shift_capped(
                 out_peaks,
@@ -1291,7 +1304,14 @@ fn run_se2_ransac(
                 if s1d.inliers > best_1d_inliers {
                     best_1d_inliers = s1d.inliers;
                 }
-                insert_top_shift_capped(&mut top3, &mut top3_len, 3, ds, s1d.mlesac, 0.5 * inlier_tol_m);
+                insert_top_shift_capped(
+                    &mut top3,
+                    &mut top3_len,
+                    3,
+                    ds,
+                    s1d.mlesac,
+                    0.5 * inlier_tol_m,
+                );
             }
 
             // Sort top3 descending by 1D score.
@@ -1328,8 +1348,14 @@ fn run_se2_ransac(
                     continue;
                 }
                 sc.next_pairs.clear();
-                let score =
-                    score_and_collect_se2(frame, cand_se2, xf, inlier_tol_m, cfg, &mut sc.next_pairs);
+                let score = score_and_collect_se2(
+                    frame,
+                    cand_se2,
+                    xf,
+                    inlier_tol_m,
+                    cfg,
+                    &mut sc.next_pairs,
+                );
                 if score.is_better_than(best_score) {
                     best_score = score;
                     best_xf = xf;
@@ -1370,7 +1396,9 @@ fn run_se2_ransac(
     }
 
     // On curved rows, an arc-length shift `ds` couples with rigid heading `dtheta ≈ kappa * ds`.
-    if best_score.inliers >= 4 && frame.max_chord_dev_m() > 0.15 && cfg.max_shift_m > 0.5 * spacing_m
+    if best_score.inliers >= 4
+        && frame.max_chord_dev_m() > 0.15
+        && cfg.max_shift_m > 0.5 * spacing_m
     {
         disambiguate_curved_arc_aliases(
             frame,
@@ -1393,13 +1421,8 @@ fn run_se2_ransac(
         let prev_mlesac = best_score.mlesac;
         let dist_tol = 2.5 * inlier_tol_m;
         let num_pairs = (cfg.ransac_iterations as usize / 16).clamp(12, 20);
-        let mut best_sub_inliers = score_se2_fast_count(
-            frame,
-            sub,
-            best_xf,
-            inlier_tol_m,
-            cfg.max_cross_track_m,
-        );
+        let mut best_sub_inliers =
+            score_se2_fast_count(frame, sub, best_xf, inlier_tol_m, cfg.max_cross_track_m);
         let is_curved = frame.max_chord_dev_m() > 0.15;
 
         for _ in 0..num_pairs {
@@ -1479,13 +1502,8 @@ fn run_se2_ransac(
                         continue;
                     };
 
-                    let sub_cnt = score_se2_fast_count(
-                        frame,
-                        sub,
-                        xf,
-                        inlier_tol_m,
-                        cfg.max_cross_track_m,
-                    );
+                    let sub_cnt =
+                        score_se2_fast_count(frame, sub, xf, inlier_tol_m, cfg.max_cross_track_m);
                     if sub_cnt + 2 >= best_sub_inliers
                         && se2_within_max_shift(frame, xf, mid_s, mx, my, cfg.max_shift_m)
                     {

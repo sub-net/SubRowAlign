@@ -48,6 +48,17 @@ pub struct NeighborhoodGraph {
 }
 
 impl NeighborhoodGraph {
+    /// Heap bytes retained by this graph's reusable buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.fixed4.capacity() * core::mem::size_of::<Node4>()
+            + self.edges.capacity() * core::mem::size_of::<EdgeVec>()
+            + self.offsets.capacity() * core::mem::size_of::<u32>()
+            + self.det_s.capacity() * core::mem::size_of::<f32>()
+            + self.det_n.capacity() * core::mem::size_of::<f32>()
+            + self.scratch.capacity() * core::mem::size_of::<(f32, EdgeVec)>()
+    }
+
     /// Constructs the k-NN spatial neighborhood graph for detections sorted by `s_m`.
     pub fn build(dets: &[AlignedDetection], cfg: &AlignConfig) -> Self {
         let mut graph = Self::default();
@@ -105,7 +116,11 @@ impl NeighborhoodGraph {
                 let mut l = i;
                 let mut r = i + 1;
                 loop {
-                    let ds_l = if l > 0 { si - ds_arr[l - 1] } else { f32::INFINITY };
+                    let ds_l = if l > 0 {
+                        si - ds_arr[l - 1]
+                    } else {
+                        f32::INFINITY
+                    };
                     let ds_r = if r < m { ds_arr[r] - si } else { f32::INFINITY };
                     let pick_left = ds_l <= ds_r;
                     let abs_ds = if pick_left { ds_l } else { ds_r };
@@ -240,7 +255,11 @@ impl NeighborhoodGraph {
         let tol2 = tol * tol;
         let inv_tol = if tol > 0.0 {
             let inv = 1.0_f32 / tol;
-            if inv.is_finite() { inv } else { 0.0_f32 }
+            if inv.is_finite() {
+                inv
+            } else {
+                0.0_f32
+            }
         } else {
             0.0_f32
         };
