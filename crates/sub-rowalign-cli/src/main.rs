@@ -64,10 +64,55 @@ USAGE:
     );
 }
 
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = std::path::Path::new(path);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut created = None;
+    for attempt in 0..8u32 {
+        let tmp_path = parent.join(format!(".tmp.{pid}.{nonce}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp file {}: {e}", tmp_path.display())),
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| format!("create temp file for {path}: too many collisions"))?;
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write temp file {}: {e}", tmp_path.display()));
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename {} -> {path}: {e}", tmp_path.display()));
+    }
+    Ok(())
+}
+
 fn write_json<T: Serialize>(path: Option<&str>, value: &T) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(value).map_err(|e| format!("JSON encode error: {e}"))?;
+    let mut json = serde_json::to_string_pretty(value).map_err(|e| format!("JSON encode error: {e}"))?;
     if let Some(p) = path {
-        fs::write(p, format!("{json}\n")).map_err(|e| format!("write {p}: {e}"))?;
+        json.push('\n');
+        write_atomic(p, json.as_bytes())?;
     } else {
         println!("{json}");
     }

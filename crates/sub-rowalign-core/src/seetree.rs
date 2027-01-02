@@ -34,6 +34,9 @@ use crate::types::{
 /// to an open-addressed spatial hash table.
 const MAX_DILATED_GRID_CELLS: u64 = 65_536;
 const MAX_DILATED_INPUT_SLOTS: usize = 20_000;
+const MAX_DILATED_GRID_ENTRIES: u64 = 2_000_000;
+const MAX_PARTICLES: usize = 262_144;
+const MAX_HASH_SEARCH_SPAN: i64 = 16;
 
 /// Huber transition threshold in standard deviations for trunk position and caliper residuals.
 pub(crate) const HUBER_DELTA_F32: f32 = 2.5;
@@ -292,9 +295,24 @@ impl SpatialGrid {
         let origin_y_dil = min_y - r;
         let span_x_m = (max_x - min_x) + 2.0 * r;
         let span_y_m = (max_y - min_y) + 2.0 * r;
-        let nx_u64 = (libm::floor(span_x_m / dilated_cell_m) as i64 + 1).max(1) as u64;
-        let ny_u64 = (libm::floor(span_y_m / dilated_cell_m) as i64 + 1).max(1) as u64;
-        let total_cells = nx_u64.saturating_mul(ny_u64);
+        let cells_x_f = span_x_m / dilated_cell_m;
+        let cells_y_f = span_y_m / dilated_cell_m;
+        let fits_dilated = occ_count <= MAX_DILATED_INPUT_SLOTS
+            && span_x_m.is_finite()
+            && span_y_m.is_finite()
+            && cells_x_f.is_finite()
+            && cells_y_f.is_finite()
+            && cells_x_f >= 0.0
+            && cells_y_f >= 0.0
+            && cells_x_f < MAX_DILATED_GRID_CELLS as f64
+            && cells_y_f < MAX_DILATED_GRID_CELLS as f64;
+        let (nx_u64, ny_u64, total_cells) = if fits_dilated {
+            let nx = ((libm::floor(cells_x_f) as i64).saturating_add(1)).max(1) as u64;
+            let ny = ((libm::floor(cells_y_f) as i64).saturating_add(1)).max(1) as u64;
+            (nx, ny, nx.saturating_mul(ny))
+        } else {
+            (0, 0, u64::MAX)
+        };
 
         if total_cells <= MAX_DILATED_GRID_CELLS && occ_count <= MAX_DILATED_INPUT_SLOTS {
             let nx = nx_u64 as u32;
@@ -363,85 +381,94 @@ impl SpatialGrid {
             }
 
             let mut offsets = vec![0u32; cell_count + 1];
-            let mut running = 0u32;
+            let mut running = 0u64;
+            let mut exceeded_entries = false;
             for i in 0..cell_count {
-                offsets[i] = running;
-                running += counts[i];
-            }
-            offsets[cell_count] = running;
-
-            // Pass 2: fill contiguous dilated cell slices.
-            let mut cursor = offsets[..cell_count].to_vec();
-            let mut slots = vec![GridSlot::default(); running as usize];
-            for gs in &local_slots {
-                let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
-                let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
-                let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
-                let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
-                for cy in cy0..=cy1 {
-                    let y_lo = (cy as f32) * cell_f32;
-                    let y_hi = y_lo + cell_f32;
-                    let dy = if gs.y_rel < y_lo {
-                        y_lo - gs.y_rel
-                    } else if gs.y_rel > y_hi {
-                        gs.y_rel - y_hi
-                    } else {
-                        0.0
-                    };
-                    let dy2 = dy * dy;
-                    if dy2 > r2_pad {
-                        continue;
+                offsets[i] = running as u32;
+                match running.checked_add(u64::from(counts[i])) {
+                    Some(next) if next <= MAX_DILATED_GRID_ENTRIES => running = next,
+                    _ => {
+                        exceeded_entries = true;
+                        break;
                     }
-                    let row_base = (cy as usize) * (nx as usize);
-                    for cx in cx0..=cx1 {
-                        let x_lo = (cx as f32) * cell_f32;
-                        let x_hi = x_lo + cell_f32;
-                        let dx = if gs.x_rel < x_lo {
-                            x_lo - gs.x_rel
-                        } else if gs.x_rel > x_hi {
-                            gs.x_rel - x_hi
+                }
+            }
+            if !exceeded_entries {
+                offsets[cell_count] = running as u32;
+
+                // Pass 2: fill contiguous dilated cell slices.
+                let mut cursor = offsets[..cell_count].to_vec();
+                let mut slots = vec![GridSlot::default(); running as usize];
+                for gs in &local_slots {
+                    let cx0 = fast_floor_f32((gs.x_rel - r_f32) * inv_cell_f32).max(0);
+                    let cx1 = fast_floor_f32((gs.x_rel + r_f32) * inv_cell_f32).min(nx_i - 1);
+                    let cy0 = fast_floor_f32((gs.y_rel - r_f32) * inv_cell_f32).max(0);
+                    let cy1 = fast_floor_f32((gs.y_rel + r_f32) * inv_cell_f32).min(ny_i - 1);
+                    for cy in cy0..=cy1 {
+                        let y_lo = (cy as f32) * cell_f32;
+                        let y_hi = y_lo + cell_f32;
+                        let dy = if gs.y_rel < y_lo {
+                            y_lo - gs.y_rel
+                        } else if gs.y_rel > y_hi {
+                            gs.y_rel - y_hi
                         } else {
                             0.0
                         };
-                        if dx * dx + dy2 <= r2_pad {
-                            let idx = row_base + cx as usize;
-                            let dst = cursor[idx] as usize;
-                            slots[dst] = *gs;
-                            cursor[idx] += 1;
+                        let dy2 = dy * dy;
+                        if dy2 > r2_pad {
+                            continue;
+                        }
+                        let row_base = (cy as usize) * (nx as usize);
+                        for cx in cx0..=cx1 {
+                            let x_lo = (cx as f32) * cell_f32;
+                            let x_hi = x_lo + cell_f32;
+                            let dx = if gs.x_rel < x_lo {
+                                x_lo - gs.x_rel
+                            } else if gs.x_rel > x_hi {
+                                gs.x_rel - x_hi
+                            } else {
+                                0.0
+                            };
+                            if dx * dx + dy2 <= r2_pad {
+                                let idx = row_base + cx as usize;
+                                let dst = cursor[idx] as usize;
+                                slots[dst] = *gs;
+                                cursor[idx] += 1;
+                            }
                         }
                     }
                 }
-            }
 
-            // Sort each non-trivial cell's slice by squared distance to cell center.
-            for cy in 0..ny {
-                let cy_mid = (cy as f32 + 0.5) * cell_f32;
-                let row_base = (cy as usize) * (nx as usize);
-                for cx in 0..nx {
-                    let idx = row_base + cx as usize;
-                    let start = offsets[idx] as usize;
-                    let end = offsets[idx + 1] as usize;
-                    if end - start > 1 {
-                        let cx_mid = (cx as f32 + 0.5) * cell_f32;
-                        slots[start..end].sort_unstable_by(|a, b| {
-                            let da = (a.x_rel - cx_mid) * (a.x_rel - cx_mid)
-                                + (a.y_rel - cy_mid) * (a.y_rel - cy_mid);
-                            let db = (b.x_rel - cx_mid) * (b.x_rel - cx_mid)
-                                + (b.y_rel - cy_mid) * (b.y_rel - cy_mid);
-                            da.total_cmp(&db)
-                        });
+                // Sort each non-trivial cell's slice by squared distance to cell center.
+                for cy in 0..ny {
+                    let cy_mid = (cy as f32 + 0.5) * cell_f32;
+                    let row_base = (cy as usize) * (nx as usize);
+                    for cx in 0..nx {
+                        let idx = row_base + cx as usize;
+                        let start = offsets[idx] as usize;
+                        let end = offsets[idx + 1] as usize;
+                        if end - start > 1 {
+                            let cx_mid = (cx as f32 + 0.5) * cell_f32;
+                            slots[start..end].sort_unstable_by(|a, b| {
+                                let da = (a.x_rel - cx_mid) * (a.x_rel - cx_mid)
+                                    + (a.y_rel - cy_mid) * (a.y_rel - cy_mid);
+                                let db = (b.x_rel - cx_mid) * (b.x_rel - cx_mid)
+                                    + (b.y_rel - cy_mid) * (b.y_rel - cy_mid);
+                                da.total_cmp(&db)
+                            });
+                        }
                     }
                 }
-            }
 
-            return Self {
-                origin_x: origin_x_dil,
-                origin_y: origin_y_dil,
-                inv_cell_m: inv_cell_f32,
-                unique_row_ids,
-                slots,
-                storage: GridStorage::DilatedDense { nx, ny, offsets },
-            };
+                return Self {
+                    origin_x: origin_x_dil,
+                    origin_y: origin_y_dil,
+                    inv_cell_m: inv_cell_f32,
+                    unique_row_ids,
+                    slots,
+                    storage: GridStorage::DilatedDense { nx, ny, offsets },
+                };
+            }
         }
 
         // Open-addressed spatial hash fallback for huge/sparse maps.
@@ -525,10 +552,18 @@ impl SpatialGrid {
         mp: &MatchParams,
     ) -> (f32, u32, f32) {
         let mut best = (mp.outlier_nll_floor, NO_ROW, mp.max_dist_sq);
+        if !wx.is_finite() || !wy.is_finite() {
+            return best;
+        }
         let min_cx = fast_floor_f32((wx - mp.max_dist_m) * self.inv_cell_m);
         let max_cx = fast_floor_f32((wx + mp.max_dist_m) * self.inv_cell_m);
         let min_cy = fast_floor_f32((wy - mp.max_dist_m) * self.inv_cell_m);
         let max_cy = fast_floor_f32((wy + mp.max_dist_m) * self.inv_cell_m);
+        let span_x = i64::from(max_cx) - i64::from(min_cx);
+        let span_y = i64::from(max_cy) - i64::from(min_cy);
+        if span_x < 0 || span_y < 0 || span_x > MAX_HASH_SEARCH_SPAN || span_y > MAX_HASH_SEARCH_SPAN {
+            return best;
+        }
 
         for cy in min_cy..=max_cy {
             for cx in min_cx..=max_cx {
@@ -777,7 +812,7 @@ impl SeeTreeFilter {
         if slots.is_empty() {
             return Err(AlignError::InsufficientSlots);
         }
-        if num_particles == 0 {
+        if num_particles == 0 || num_particles > MAX_PARTICLES {
             return Err(AlignError::InvalidConfig);
         }
         validate_init_inputs(slots, init_pose, init_std, cfg)?;
@@ -905,6 +940,11 @@ impl SeeTreeFilter {
         let ox = self.grid.origin_x;
         let oy = self.grid.origin_y;
 
+        let base_dth = if abs_f64(odom.dtheta_rad) > 1e4 {
+            libm::remainder(odom.dtheta_rad, TAU)
+        } else {
+            odom.dtheta_rad
+        };
         for ((ds, dlat), dth) in self
             .noise_ds
             .iter_mut()
@@ -913,7 +953,12 @@ impl SeeTreeFilter {
         {
             *ds = (odom.ds_m + self.rng.next_normal() * sig_s) as f32;
             *dlat = (odom.dlat_m + self.rng.next_normal() * sig_lat) as f32;
-            *dth = (odom.dtheta_rad + self.rng.next_normal() * sig_theta) as f32;
+            let raw_dth = base_dth + self.rng.next_normal() * sig_theta;
+            *dth = if abs_f64(raw_dth) > 1e4 {
+                libm::remainder(raw_dth, TAU) as f32
+            } else {
+                raw_dth as f32
+            };
         }
 
         #[cfg(feature = "simd")]
@@ -1745,6 +1790,15 @@ fn validate_init_inputs(
         || cfg.resample_ratio > 1.0
         || cfg.grid_cell_m < MIN_POSITIVE_TOL_M
         || cfg.headland_noise_scale < 0.0
+        || !(cfg.sigma_s_m as f32).is_finite()
+        || !(cfg.sigma_lat_m as f32).is_finite()
+        || !(cfg.sigma_theta_rad as f32).is_finite()
+        || !(cfg.sigma_pos_m as f32).is_finite()
+        || !(cfg.sigma_width_m as f32).is_finite()
+        || !(cfg.max_obs_dist_m as f32).is_finite()
+        || !(cfg.outlier_nll_floor as f32).is_finite()
+        || !(cfg.grid_cell_m as f32).is_finite()
+        || !(cfg.headland_noise_scale as f32).is_finite()
     {
         return Err(AlignError::InvalidConfig);
     }

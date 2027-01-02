@@ -413,12 +413,29 @@ fn map_align_error(err: AlignError) -> SubStatus {
     }
 }
 
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
 unsafe fn slice_from_ffi<'a, T>(
     ptr: *const T,
     len: usize,
     allow_null_when_empty: bool,
     name: &'static str,
 ) -> Result<&'a [T], SubStatus> {
+    if !ptr.is_null() && !ptr.is_aligned() {
+        set_last_error(format!("misaligned {name} pointer"));
+        return Err(SubStatus::ErrInvalidArg);
+    }
     if len == 0 {
         if !allow_null_when_empty && ptr.is_null() {
             set_last_error(format!("null {name} pointer"));
@@ -435,7 +452,12 @@ unsafe fn slice_from_ffi<'a, T>(
         set_last_error(format!("{name} length exceeds addressable range"));
         return Err(SubStatus::ErrInvalidArg);
     }
-    // SAFETY: Caller guarantees `ptr` is valid and readable for `len` elements.
+    let byte_len = len * elem_size;
+    if (ptr as usize).checked_add(byte_len).is_none() {
+        set_last_error(format!("{name} range overflows address space"));
+        return Err(SubStatus::ErrInvalidArg);
+    }
+    // SAFETY: Caller guarantees `ptr` is valid and readable for `len` elements; alignment and bounds checked above.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -757,9 +779,9 @@ pub unsafe extern "C" fn sub_rowalign_align_row(
             set_last_error("null out_result pointer");
             return SubStatus::ErrNullPointer;
         }
-        // SAFETY: `out_result` is non-null and writable.
-        unsafe {
-            out_result.write(SubRowAlignResult::empty());
+        if !out_result.is_aligned() {
+            set_last_error("misaligned out_result pointer");
+            return SubStatus::ErrInvalidArg;
         }
 
         let raw_slots = match unsafe { slice_from_ffi(slots, slots_len, false, "slots") } {
@@ -771,6 +793,33 @@ pub unsafe extern "C" fn sub_rowalign_align_row(
             Ok(s) => s,
             Err(code) => return code,
         };
+        if !cfg.is_null() && !cfg.is_aligned() {
+            set_last_error("misaligned cfg pointer");
+            return SubStatus::ErrInvalidArg;
+        }
+
+        let out_addr = out_result as usize;
+        let out_size = size_of::<SubRowAlignResult>();
+        if ranges_overlap(
+            out_addr,
+            out_size,
+            raw_slots.as_ptr() as usize,
+            std::mem::size_of_val(raw_slots),
+        ) || ranges_overlap(
+            out_addr,
+            out_size,
+            raw_dets.as_ptr() as usize,
+            std::mem::size_of_val(raw_dets),
+        ) || (!cfg.is_null() && ranges_overlap(out_addr, out_size, cfg as usize, size_of::<SubAlignConfig>()))
+        {
+            set_last_error("out_result overlaps input buffer");
+            return SubStatus::ErrInvalidArg;
+        }
+
+        // SAFETY: `out_result` is non-null, aligned, disjoint from inputs, and writable.
+        unsafe {
+            out_result.write(SubRowAlignResult::empty());
+        }
 
         let core_cfg = if cfg.is_null() {
             AlignConfig::default()
@@ -814,7 +863,7 @@ pub unsafe extern "C" fn sub_rowalign_align_row(
 #[no_mangle]
 pub unsafe extern "C" fn sub_rowalign_result_free(result: *mut SubRowAlignResult) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if result.is_null() {
+        if result.is_null() || !result.is_aligned() {
             return;
         }
         // SAFETY: `result` is non-null and points to a caller-owned `SubRowAlignResult`.
@@ -886,7 +935,11 @@ pub unsafe extern "C" fn sub_seetree_new_with_config(
         let core_cfg = if cfg.is_null() {
             SeeTreeConfig::default()
         } else {
-            // SAFETY: `cfg` is non-null and points to a valid `SubSeeTreeConfig`.
+            if !cfg.is_aligned() {
+                set_last_error("misaligned cfg pointer");
+                return ptr::null_mut();
+            }
+            // SAFETY: `cfg` is non-null, aligned, and points to a valid `SubSeeTreeConfig`.
             SeeTreeConfig::from(unsafe { *cfg })
         };
 
@@ -930,6 +983,10 @@ pub unsafe extern "C" fn sub_seetree_predict(
             set_last_error("null filter pointer");
             return SubStatus::ErrNullPointer;
         }
+        if !filter.is_aligned() {
+            set_last_error("misaligned filter pointer");
+            return SubStatus::ErrInvalidArg;
+        }
         if !odom.ds_m.is_finite() || !odom.dtheta_rad.is_finite() || !odom.dlat_m.is_finite() {
             set_last_error("non-finite odometry input");
             return SubStatus::ErrNonFiniteInput;
@@ -968,10 +1025,23 @@ pub unsafe extern "C" fn sub_seetree_update(
             set_last_error("null pointer passed to sub_seetree_update");
             return SubStatus::ErrNullPointer;
         }
+        if !filter.is_aligned() || !out_estimate.is_aligned() {
+            set_last_error("misaligned pointer passed to sub_seetree_update");
+            return SubStatus::ErrInvalidArg;
+        }
         let raw_obs = match unsafe { slice_from_ffi(obs, obs_len, true, "obs") } {
             Ok(s) => s,
             Err(code) => return code,
         };
+        if ranges_overlap(
+            out_estimate as usize,
+            size_of::<SubPoseEstimate>(),
+            raw_obs.as_ptr() as usize,
+            std::mem::size_of_val(raw_obs),
+        ) {
+            set_last_error("out_estimate overlaps obs buffer");
+            return SubStatus::ErrInvalidArg;
+        }
         for o in raw_obs {
             if !o.x_m.is_finite()
                 || !o.y_m.is_finite()
@@ -1018,6 +1088,10 @@ pub unsafe extern "C" fn sub_seetree_estimate(
             set_last_error("null pointer passed to sub_seetree_estimate");
             return SubStatus::ErrNullPointer;
         }
+        if !filter.is_aligned() || !out_estimate.is_aligned() {
+            set_last_error("misaligned pointer passed to sub_seetree_estimate");
+            return SubStatus::ErrInvalidArg;
+        }
         // SAFETY: `filter` is non-null and valid for this call.
         let f = unsafe { &*filter };
         let est = f.inner.estimate();
@@ -1044,7 +1118,7 @@ pub unsafe extern "C" fn sub_seetree_estimate(
 #[no_mangle]
 pub unsafe extern "C" fn sub_seetree_particle_count(filter: *const SubSeeTreeFilter) -> usize {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        if filter.is_null() {
+        if filter.is_null() || !filter.is_aligned() {
             return 0;
         }
         // SAFETY: `filter` is non-null and valid for this call.
@@ -1063,7 +1137,7 @@ pub unsafe extern "C" fn sub_seetree_particle_count(filter: *const SubSeeTreeFil
 #[no_mangle]
 pub unsafe extern "C" fn sub_seetree_free(filter: *mut SubSeeTreeFilter) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !filter.is_null() {
+        if !filter.is_null() && filter.is_aligned() {
             // SAFETY: `filter` was allocated via `Box::into_raw` by `sub_seetree_new*()`.
             unsafe {
                 drop(Box::from_raw(filter));

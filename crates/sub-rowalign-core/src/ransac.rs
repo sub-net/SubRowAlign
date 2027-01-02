@@ -1613,8 +1613,12 @@ fn disambiguate_curved_arc_aliases(
     let (bmx, bmy) = best_xf.apply(mx, my);
     let base_shift = frame.project_unchecked(bmx, bmy).along_track_m - mid_s;
     let limit = cfg.max_shift_m + spacing_m;
-    let k_min = (((-limit - base_shift) / spacing_m) as isize - 1).max(-20);
-    let k_max = (((limit - base_shift) / spacing_m) as isize + 1).min(20);
+    let k_min = (((-limit - base_shift) / spacing_m).clamp(-20.0, 20.0) as isize)
+        .saturating_sub(1)
+        .max(-20);
+    let k_max = (((limit - base_shift) / spacing_m).clamp(-20.0, 20.0) as isize)
+        .saturating_add(1)
+        .min(20);
     let max_skew = cfg.max_heading_skew_rad;
     let base_xf = *best_xf;
     let mut improved = false;

@@ -92,6 +92,11 @@ pub(crate) fn fast_sqrt_f64(x: f64) -> f64 {
 pub(crate) fn fast_sincos_f64(x: f64) -> (f64, f64) {
     const PI_2_LO: f64 = 6.123_233_995_736_766e-17_f64;
 
+    let x = if abs_f64(x) > 1e6 {
+        libm::remainder(x, core::f64::consts::TAU)
+    } else {
+        x
+    };
     let qf = x * FRAC_2_PI;
     let q = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i64;
     let q_f64 = q as f64;
@@ -154,6 +159,11 @@ pub(crate) fn wrap_angle_f32(x: f32) -> f32 {
     const INV_TAU: f32 = 1.0 / TAU_F32;
     const TAU_HI: f32 = 6.283_142_f32; // 0x40c90f80 exact * 4
     const TAU_LO: f32 = 4.321_709_3e-5_f32;
+    let x = if abs_f32(x) > 1e4 {
+        libm::remainder(x as f64, core::f64::consts::TAU) as f32
+    } else {
+        x
+    };
     let qf = x * INV_TAU;
     let q = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i32;
     let q_f = q as f32;
@@ -174,6 +184,11 @@ pub(crate) fn fast_sincos_f32(x: f32) -> (f32, f32) {
     const PI_2_2: f32 = 1.080_427_3e-5_f32;
     const PI_2_3: f32 = 6.077_100_5e-11_f32;
 
+    let x = if abs_f32(x) > 1e4 {
+        libm::remainder(x as f64, core::f64::consts::TAU) as f32
+    } else {
+        x
+    };
     let qf = x * FRAC_2_PI_F32;
     let q = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i32;
     let q_f = q as f32;

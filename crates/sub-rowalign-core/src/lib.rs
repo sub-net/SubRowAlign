@@ -192,6 +192,7 @@ fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
 
     if cfg.max_shift_m < 0.0
         || cfg.max_heading_skew_rad < 0.0
+        || cfg.max_heading_skew_rad > core::f64::consts::PI
         || (cfg.nominal_spacing_m > 0.0 && cfg.nominal_spacing_m < MIN_POSITIVE_TOL_M)
         || (cfg.ransac_inlier_tol_m > 0.0 && cfg.ransac_inlier_tol_m < MIN_POSITIVE_TOL_M)
         || (cfg.max_match_m > 0.0 && cfg.max_match_m < MIN_POSITIVE_TOL_M)
